@@ -73,8 +73,9 @@
 
   function sendVideoCrop(videoEl) {
     if (!videoEl || videoEl.paused || videoEl.ended || videoEl.readyState < 2) return;
+    if (videoEl.closest && videoEl.closest('ytd-video-preview, #video-preview-container')) return;
     const rect = videoEl.getBoundingClientRect();
-    if (rect.width < 120 || rect.height < 90) return;
+    if (rect.width < 160 || rect.height < 90 || rect.bottom <= 0 || rect.top >= window.innerHeight) return;
 
     if (!chrome?.runtime?.id) {
       if (monitorInterval) clearInterval(monitorInterval);
@@ -99,6 +100,7 @@
   }
 
   function startMonitoring(videoEl) {
+    if (!videoEl || (videoEl.closest && videoEl.closest('ytd-video-preview, #video-preview-container'))) return;
     activeVideoEl = videoEl;
     if (monitorInterval) clearInterval(monitorInterval);
 

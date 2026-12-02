@@ -197,7 +197,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.url || changeInfo.status === 'loading') {
     delete activeTabAudioSnippets[tabId];
   }
-  if (changeInfo.status !== 'complete') return;
+  const isSpaNav = Boolean(changeInfo.url && tab.status === 'complete' && !changeInfo.status);
+  if (changeInfo.status !== 'complete' && !isSpaNav) return;
   if (!tab.url) return;
   if (!tab.url.startsWith('http://') && !tab.url.startsWith('https://') && !tab.url.startsWith('file://')) return;
 
@@ -211,6 +212,7 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
   let pageText = '';
   let domFeatures = {};
   let videoFrames = liveVideoFrames || [];
+  let detectedPlayerRect = null;
 
   try {
     const res = await chrome.scripting.executeScript({
@@ -221,11 +223,28 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
           let t = (mainEl ? mainEl.innerText : '') || document.body.innerText || document.body.textContent || '';
           let textContent = t.replace(/\s+/g, ' ').trim().substring(0, 3500);
 
-          let videoEl = document.querySelector('video');
+          // Only analyze video elements that are visible and actively playing (ignore hidden/paused/hover previews)
+          const playingVideos = Array.from(document.querySelectorAll('video')).filter(v => {
+            if (v.paused || v.ended || v.readyState < 2) return false;
+            if (v.closest('ytd-video-preview, #video-preview-container')) return false;
+            const r = v.getBoundingClientRect();
+            return r.width >= 160 && r.height >= 90 && r.bottom > 0 && r.top < window.innerHeight;
+          });
+          let videoEl = playingVideos[0] || null;
           let hasVideo = !!videoEl;
+          let autoRect = null;
           let frames = [];
 
           if (videoEl) {
+            const vr = videoEl.getBoundingClientRect();
+            autoRect = {
+              x: Math.max(0, vr.left),
+              y: Math.max(0, vr.top),
+              width: vr.width,
+              height: vr.height,
+              viewport_width: window.innerWidth,
+              viewport_height: window.innerHeight
+            };
             try {
               const canvas = document.createElement('canvas');
               canvas.width = 320;
@@ -316,22 +335,25 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
             input_count: inputCount,
             has_fixed_overlay: hasFixedOverlay
           };
-          return { text: textContent, features: features, frames: frames };
-        } catch { return { text: '', features: {}, frames: [] }; }
+          return { text: textContent, features: features, frames: frames, playerRect: autoRect };
+        } catch { return { text: '', features: {}, frames: [], playerRect: null }; }
       },
     });
 
     if (res?.[0]?.result) {
       pageText = res[0].result.text;
       domFeatures = res[0].result.features;
-      videoFrames = res[0].result.frames || [];
+      if (!liveVideoFrames || liveVideoFrames.length === 0) {
+        videoFrames = res[0].result.frames || [];
+      }
+      detectedPlayerRect = res[0].result.playerRect || null;
     }
   } catch (e) {
     console.warn(`[PhishGuard] Script injection note for tab ${tabId}:`, e.message);
   }
 
-  // Cross-Origin / Screen Capture Fallback (e.g. YouTube, iframes, external CDNs)
-  if (domFeatures.has_video && videoFrames.length === 0 && tab.windowId) {
+  // Cross-Origin / Screen Capture Fallback (only when an active visible video is actually playing)
+  if (!liveAudio && domFeatures.has_video && videoFrames.length === 0 && tab.windowId) {
     try {
       for (let i = 0; i < 4; i++) {
         const tabCap = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 50 });
@@ -354,7 +376,7 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
     text: pageText,
     dom_features: domFeatures,
     video_frames: videoFrames,
-    player_rect: playerRect,
+    player_rect: playerRect || detectedPlayerRect,
     audio: liveAudio || activeTabAudioSnippets[tabId] || null
   };
 
