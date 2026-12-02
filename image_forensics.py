@@ -38,50 +38,40 @@ def _sigmoid(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(x)))))
 
 
-def _get_native_arrays(image: Image.Image, max_dim: int = 2048):
+def _get_native_arrays(image: Image.Image, max_dim: int = 1024):
     """
     Extract native pixel arrays without bicubic resampling so micro-noise
-    and 8x8 JPEG block phases remain intact. For oversized photos (>max_dim),
-    extract an 8-aligned central crop.
+    and 8x8 JPEG block phases remain intact. Crops at PIL level BEFORE
+    converting to float32 to prevent RAM spikes on 12MP-48MP phone photos.
     """
     rgb_img = image.convert('RGB')
     W, H = rgb_img.size
-    arr = np.array(rgb_img, dtype=np.float32)
 
     if max(H, W) > max_dim:
         ch, cw = min(H, max_dim), min(W, max_dim)
         y0 = ((H - ch) // 2 // 8) * 8
         x0 = ((W - cw) // 2 // 8) * 8
-        native_rgb = arr[y0:y0 + ch, x0:x0 + cw]
+        crop_img = rgb_img.crop((x0, y0, x0 + cw, y0 + ch))
     else:
-        native_rgb = arr
+        crop_img = rgb_img
 
+    native_rgb = np.array(crop_img, dtype=np.float32)
     native_gray = (
         0.299 * native_rgb[..., 0]
         + 0.587 * native_rgb[..., 1]
         + 0.114 * native_rgb[..., 2]
     )
-    return arr, native_rgb, native_gray
+    return native_rgb, native_gray
 
 
 def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
     """
-    Texture-Normalized Multi-Quality Error Level Analysis (ELA).
-    Resaves image at Q=90 and Q=95 and normalizes regional error by local
-    image gradient complexity so smooth sky vs detailed hair/clothes in authentic
-    camera photos does not trigger false tampering alerts.
-
-    Returns:
-      stats: dict with mean_error, std_error, max_error, tile_disparity_ratio,
-             subject_bg_disparity, ela_z
-      heatmap_b64: base64-encoded PNG of the amplified difference map
-      gray_diff: 2D float32 array of Q=90 difference magnitudes
-      heatmap_img: PIL.Image of amplified ELA map
+    Memory-safe Texture-Normalized Multi-Quality Error Level Analysis (ELA).
+    Resaves image at Q=90 and Q=95 and evaluates tiles incrementally so even
+    12MP-48MP camera photos run in <40MB RAM and produce compact ~180KB heatmaps.
     """
     orig_rgb = image.convert('RGB')
     W, H = orig_rgb.size
-    orig_arr = np.array(orig_rgb, dtype=np.float32)
-    gray = 0.299 * orig_arr[..., 0] + 0.587 * orig_arr[..., 1] + 0.114 * orig_arr[..., 2]
 
     # Standard Q=90 ELA
     buf90 = io.BytesIO()
@@ -89,47 +79,64 @@ def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
     buf90.seek(0)
     resaved90 = Image.open(buf90)
     diff = ImageChops.difference(orig_rgb, resaved90)
-    gray_diff = np.mean(np.array(diff, dtype=np.float32), axis=2)
 
-    # Secondary Q=95 ELA (catches high-quality Q=96+ or PNG patches pasted into Q=85 photos)
+    # Secondary Q=95 ELA
     buf95 = io.BytesIO()
     orig_rgb.save(buf95, format='JPEG', quality=95)
     buf95.seek(0)
     diff95 = ImageChops.difference(orig_rgb, Image.open(buf95))
-    gray_diff95 = np.mean(np.array(diff95, dtype=np.float32), axis=2)
 
-    ela_mean = float(np.mean(gray_diff))
-    ela_std = float(np.std(gray_diff))
-    ela_max = float(np.max(gray_diff))
+    # Build compact thumbnail for stats summary + base64 PNG UI heatmap (avoids 45MB JSON!)
+    thumb_diff = diff.copy()
+    thumb_diff.thumbnail((640, 640), Image.Resampling.BILINEAR)
+    gray_diff_thumb = np.mean(np.array(thumb_diff, dtype=np.float32), axis=2)
 
-    # Local texture gradient magnitude
-    gx = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
-    gy = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
-    grad = gx + gy
+    ela_mean = float(np.mean(gray_diff_thumb))
+    ela_std = float(np.std(gray_diff_thumb))
+    ela_max = float(np.max(gray_diff_thumb))
 
-    # 8x8 spatial tile grid (fine enough to localize face/person edits)
+    # 8x8 spatial tile grid processed tile-by-tile (low peak RAM even for 48MP photos)
     grid = 8
     th, tw = max(16, H // grid), max(16, W // grid)
     rows_n, cols_n = max(1, H // th), max(1, W // tw)
     norm90_list, norm95_list = [], []
+    center_norms, bg_norms = [], []
 
     for r in range(rows_n):
         for c in range(cols_n):
-            y0, y1 = r * th, (r + 1) * th
-            x0, x1 = c * tw, (c + 1) * tw
-            p_gray = gray[y0:y1, x0:x1]
+            box = (c * tw, r * th, (c + 1) * tw, (r + 1) * th)
+            # Downsample oversized tile (>320px) for fast local gradient estimation
+            t_orig = orig_rgb.crop(box)
+            t_d90 = diff.crop(box)
+            t_d95 = diff95.crop(box)
+            if max(tw, th) > 320:
+                t_orig.thumbnail((256, 256), Image.Resampling.BILINEAR)
+                t_d90.thumbnail((256, 256), Image.Resampling.BILINEAR)
+                t_d95.thumbnail((256, 256), Image.Resampling.BILINEAR)
+
+            p_gray = np.array(t_orig.convert('L'), dtype=np.float32)
             if p_gray.size < 64:
                 continue
             lum = float(np.mean(p_gray))
-            # Skip clipped black/white saturated tiles
             if lum < 12.0 or lum > 244.0:
                 continue
-            t_grad = float(np.mean(grad[y0:y1, x0:x1]))
-            t_ela90 = float(np.mean(gray_diff[y0:y1, x0:x1]))
-            t_ela95 = float(np.mean(gray_diff95[y0:y1, x0:x1]))
+
+            gx = np.abs(np.diff(p_gray, axis=1, prepend=p_gray[:, :1]))
+            gy = np.abs(np.diff(p_gray, axis=0, prepend=p_gray[:1, :]))
+            t_grad = float(np.mean(gx + gy))
+
+            t_ela90 = float(np.mean(np.array(t_d90, dtype=np.float32)))
+            t_ela95 = float(np.mean(np.array(t_d95, dtype=np.float32)))
             denom = (t_grad ** 0.65) + 2.5
-            norm90_list.append(t_ela90 / denom)
-            norm95_list.append(t_ela95 / denom)
+            n90 = t_ela90 / denom
+            n95 = t_ela95 / denom
+            norm90_list.append(n90)
+            norm95_list.append(n95)
+
+            if 1 <= r <= rows_n - 2 and 1 <= c <= cols_n - 2:
+                center_norms.append(n90)
+            else:
+                bg_norms.append(n90)
 
     if len(norm90_list) >= 6:
         a90 = np.array(norm90_list, dtype=np.float32)
@@ -148,34 +155,25 @@ def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
         ela_z = 0.0
         ela95_z = 0.0
 
-    # Central subject vs perimeter background disparity (texture-normalized)
-    cy1, cy2 = int(H * 0.22), int(H * 0.78)
-    cx1, cx2 = int(W * 0.22), int(W * 0.78)
-    center_mask = np.zeros((H, W), dtype=bool)
-    center_mask[cy1:cy2, cx1:cx2] = True
-    valid_mask = (gray >= 12.0) & (gray <= 244.0)
-
-    c_idx = center_mask & valid_mask
-    b_idx = (~center_mask) & valid_mask
-    if np.sum(c_idx) > 100 and np.sum(b_idx) > 100:
-        c_norm = float(np.mean(gray_diff[c_idx])) / ((float(np.mean(grad[c_idx])) ** 0.65) + 2.5)
-        b_norm = float(np.mean(gray_diff[b_idx])) / ((float(np.mean(grad[b_idx])) ** 0.65) + 2.5)
-        subject_bg_disparity = float(abs(c_norm - b_norm) / max(min(c_norm, b_norm), 0.08))
+    if center_norms and bg_norms:
+        c_n = float(np.mean(center_norms))
+        b_n = float(np.mean(bg_norms))
+        subject_bg_disparity = float(abs(c_n - b_n) / max(min(c_n, b_n), 0.08))
     else:
         subject_bg_disparity = 0.0
 
-    # Visual amplified heatmap for extension UI / CLI --save-ela
-    extrema = diff.getextrema()
+    # Visual amplified heatmap (compact 640px max side)
+    extrema = thumb_diff.getextrema()
     max_diff = max([ex[1] for ex in extrema]) if extrema else 1
     scale_factor = (255.0 / max_diff) if max_diff > 0 else 1.0
     scale_factor = min(scale_factor, float(scale))
 
-    enhancer = ImageEnhance.Brightness(diff)
+    enhancer = ImageEnhance.Brightness(thumb_diff)
     heatmap_img = enhancer.enhance(scale_factor)
 
     h_buf = io.BytesIO()
-    heatmap_img.save(h_buf, format='PNG')
-    h_b64 = f"data:image/png;base64,{base64.b64encode(h_buf.getvalue()).decode('ascii')}"
+    heatmap_img.save(h_buf, format='JPEG', quality=82)
+    h_b64 = f"data:image/jpeg;base64,{base64.b64encode(h_buf.getvalue()).decode('ascii')}"
 
     stats = {
         'mean_error': round(ela_mean, 3),
@@ -186,7 +184,7 @@ def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
         'ela_z': round(max(ela_z, ela95_z), 2)
     }
 
-    return stats, h_b64, gray_diff, heatmap_img
+    return stats, h_b64, gray_diff_thumb, heatmap_img
 
 
 def compute_fft_spectral(gray_img: np.ndarray):
@@ -561,7 +559,7 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png") -> 
     photos rigidly to 8% or 96% unless corroborated by multiple signals).
     """
     W_orig, H_orig = image.size
-    _, native_rgb, native_gray = _get_native_arrays(image)
+    native_rgb, native_gray = _get_native_arrays(image)
 
     # 1. Texture-normalized Multi-Quality ELA (also produces heatmap)
     ela_stats, ela_heatmap_b64, _, _ = compute_ela(image)

@@ -665,14 +665,28 @@ async function handleImageFile(file) {
       const backend = await getActiveBackendUrl();
       const base64Data = e.target.result;
 
-      const resp = await fetch(`${backend}/analyze_image_file`, {
+      const reqBody = JSON.stringify({
+        image: base64Data,
+        filename: file.name || 'image.png'
+      });
+
+      let resp = await fetch(`${backend}/analyze_image_file`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          image: base64Data,
-          filename: file.name || 'image.png'
-        })
+        body: reqBody,
+        signal: AbortSignal.timeout(45000)
       });
+
+      // Retry once if cloud container is waking up or deploying (HTTP 502/503)
+      if (resp.status === 502 || resp.status === 503) {
+        await new Promise(r => setTimeout(r, 3000));
+        resp = await fetch(`${backend}/analyze_image_file`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: reqBody,
+          signal: AbortSignal.timeout(45000)
+        });
+      }
 
       if (!resp.ok) {
         throw new Error(`Server returned HTTP ${resp.status}`);
