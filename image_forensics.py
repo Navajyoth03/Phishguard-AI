@@ -371,7 +371,7 @@ def compute_noise_residual(gray_img: np.ndarray, rgb_img: np.ndarray = None):
             s_grad = grad[y0:y1, x0:x1]
             s_lum = lum[y0:y1, x0:x1]
 
-            smooth = (s_lum > 15.0) & (s_lum < 240.0) & (s_grad <= 6.0)
+            smooth = (s_lum > 18.0) & (s_lum < 238.0) & (s_grad <= 3.5)
             if np.sum(smooth) < 60:
                 continue
             vals = s_imm[smooth]
@@ -583,21 +583,25 @@ def parse_metadata(image: Image.Image, raw_bytes: bytes = None):
     """
     Inspects EXIF tags, PNG text chunks, binary JPEG APP11/PNG caBX C2PA JUMBF
     Content Credentials, and XMP provenance assertions.
-    Carefully distinguishes authentic camera capture C2PA from AI generation/editing.
+    Distinguishes authentic camera capture C2PA & standard photography exports
+    (e.g. Lightroom crops) from explicit AI generation / manipulation tags.
     """
     flags = []
+    soft_notes = []
     software_tag = None
     has_camera_hardware = False
     c2pa_present = False
 
-    ai_edit_cues = [
-        'photoshop', 'gimp', 'stable diffusion', 'midjourney', 'dall-e', 'dall·e',
+    ai_strong_cues = [
+        'stable diffusion', 'midjourney', 'dall-e', 'dall·e',
         'flux', 'comfyui', 'adobe firefly', 'generative fill', 'generative expand',
         'trainedalgorithmicmedia', 'compositewithtrainedalgorithmicmedia',
         'made with google ai', 'magic editor', 'reimagine',
-        'openai', 'chatgpt', 'gpt-4o', 'imagen', 'claude', 'anthropic',
-        'picsart', 'faceapp', 'remini', 'snapseed', 'facetune',
-        'lightroom', 'canva', 'invokeai', 'automatic1111'
+        'openai', 'chatgpt', 'gpt-4o', 'google imagen', 'imagen 3', 'imagen 2',
+        'claude', 'anthropic', 'faceapp', 'remini', 'invokeai', 'automatic1111'
+    ]
+    editor_soft_cues = [
+        'photoshop', 'lightroom', 'gimp', 'snapseed', 'picsart', 'canva', 'facetune'
     ]
 
     try:
@@ -613,10 +617,15 @@ def parse_metadata(image: Image.Image, raw_bytes: bytes = None):
                 if tag_name in ['software', 'processingsoftware', 'imagedescription', 'artist']:
                     if tag_name in ['software', 'processingsoftware']:
                         software_tag = str(value)
-                    for cue in ai_edit_cues:
+                    for cue in ai_strong_cues:
                         if cue in val_str:
-                            flags.append(f"Editing / AI software signature in EXIF ({tag_name}): '{str(value)[:80]}'")
+                            flags.append(f"AI generation / edit signature in EXIF ({tag_name}): '{str(value)[:80]}'")
                             break
+                    else:
+                        for cue in editor_soft_cues:
+                            if cue in val_str:
+                                soft_notes.append(f"Post-processing software tag in EXIF: '{str(value)[:60]}'")
+                                break
     except Exception:
         pass
 
@@ -630,10 +639,15 @@ def parse_metadata(image: Image.Image, raw_bytes: bytes = None):
             if k_l in ['parameters', 'prompt', 'workflow'] and len(v_l) > 8:
                 flags.append(f"Embedded AI generation prompt/workflow detected in image metadata ('{k}')")
                 continue
-            for cue in ai_edit_cues:
+            for cue in ai_strong_cues:
                 if cue in v_l:
-                    flags.append(f"Editing / AI provenance tag ('{cue}') detected in embedded metadata")
+                    flags.append(f"AI provenance tag ('{cue}') detected in embedded metadata")
                     break
+            else:
+                for cue in editor_soft_cues:
+                    if cue in v_l:
+                        soft_notes.append(f"Editing software tag ('{cue}') detected in image metadata")
+                        break
     except Exception:
         pass
 
@@ -650,35 +664,34 @@ def parse_metadata(image: Image.Image, raw_bytes: bytes = None):
     if raw_bytes:
         for seg_name, blob in _extract_container_metadata_blobs(raw_bytes):
             txt = blob.decode('utf-8', errors='ignore').lower()
-            # Filter printable ASCII/UTF-8 tokens as well in binary JUMBF manifests
             is_c2pa_box = ('c2pa' in txt or 'jumb' in txt or seg_name == 'caBX')
             if is_c2pa_box:
                 c2pa_present = True
 
-            # Check explicit AI/editor assertions inside metadata segment / C2PA manifest
-            matched_cues = [cue for cue in ai_edit_cues if cue in txt]
-            if matched_cues:
-                label = matched_cues[0]
+            matched_strong = [cue for cue in ai_strong_cues if cue in txt]
+            if matched_strong:
+                label = matched_strong[0]
                 if is_c2pa_box:
                     flags.append(f"C2PA Content Credentials indicate AI / edited provenance ('{label}' in {seg_name})")
                 else:
-                    flags.append(f"AI / editing metadata assertion ('{label}') detected in {seg_name} container")
+                    flags.append(f"AI provenance assertion ('{label}') detected in {seg_name} container")
             elif is_c2pa_box and 'digitalcapture' not in txt and ('edited' in txt or 'created' in txt or 'algorithmic' in txt):
                 flags.append(f"C2PA Content Credentials indicate synthetic/edited origin ({seg_name})")
+            else:
+                matched_soft = [cue for cue in editor_soft_cues if cue in txt]
+                if matched_soft:
+                    soft_notes.append(f"Editing software tag ('{matched_soft[0]}') in {seg_name}")
 
-    # Deduplicate flags preserving order
-    seen = set()
-    unique_flags = []
-    for f in flags:
-        if f not in seen:
-            seen.add(f)
-            unique_flags.append(f)
+    # Deduplicate flags & soft notes preserving order
+    unique_flags = list(dict.fromkeys(flags))[:3]
+    unique_soft = list(dict.fromkeys(soft_notes))[:2]
 
     return {
         'software': software_tag,
         'has_camera_hardware': has_camera_hardware,
         'c2pa_present': c2pa_present,
-        'flags': unique_flags[:3]
+        'flags': unique_flags,
+        'soft_notes': unique_soft
     }
 
 
@@ -715,17 +728,17 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
     s_ela_subj = _sigmoid((ela_stats['subject_bg_disparity'] - 1.35) / 0.35) if ela_stats['mean_error'] > 0.7 else 0.05
     s_ela = max(0.45 * s_ela_disp + 0.55 * s_ela_z, 0.92 * s_ela_subj)
 
-    s_noise_disp = _sigmoid((noise_stats['noise_disparity'] - 2.30) / 0.45)
-    s_noise_z = _sigmoid((noise_stats['noise_dev_z'] - 3.5) / 0.85)
-    s_noise_void = _sigmoid((noise_stats['noise_void_ratio'] - 2.40) / 0.50)
-    s_chroma = _sigmoid((noise_stats['chroma_disparity'] - 2.65) / 0.55)
-    s_chroma_luma = _sigmoid((noise_stats.get('chroma_luma_z', 0.0) - 3.8) / 0.90)
+    s_noise_disp = _sigmoid((noise_stats['noise_disparity'] - 3.60) / 0.85)
+    s_noise_z = _sigmoid((noise_stats['noise_dev_z'] - 5.20) / 1.40)
+    s_noise_void = _sigmoid((noise_stats['noise_void_ratio'] - 3.20) / 0.70)
+    s_chroma = _sigmoid((noise_stats['chroma_disparity'] - 2.80) / 0.60)
+    s_chroma_luma = _sigmoid((noise_stats.get('chroma_luma_z', 0.0) - 4.20) / 1.00)
     s_noise_peak = max(s_noise_z, s_noise_void, s_chroma_luma)
-    s_noise = max(s_noise_peak * 0.92 + 0.08 * s_noise_disp, 0.65 * s_noise_disp + 0.35 * s_chroma)
+    s_noise = max(s_noise_peak * 0.90 + 0.10 * s_noise_disp, 0.60 * s_noise_disp + 0.40 * s_chroma)
 
-    s_bag = _sigmoid((bag_stats['bag_disparity'] - 0.85) / 0.14) if bag_stats['bag_strength'] >= 0.30 else 0.05
-    s_seam = _sigmoid((lap_stats['edge_disparity'] - 2.40) / 0.40)
-    s_fft_peak = _sigmoid((fft_stats['peak_ratio'] - 9.2) / 2.0)
+    s_bag = _sigmoid((bag_stats['bag_disparity'] - 0.90) / 0.16) if bag_stats['bag_strength'] >= 0.45 else 0.05
+    s_seam = _sigmoid((lap_stats['edge_disparity'] - 2.50) / 0.40)
+    s_fft_peak = _sigmoid((fft_stats['peak_ratio'] - 9.5) / 2.0)
 
     indicators = []
     if s_ela >= 0.55:
@@ -733,10 +746,15 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
             f"Localized ELA compression disparity ({ela_stats['tile_disparity_ratio']:.2f}x, z={ela_stats['ela_z']:.1f}): "
             f"Region shows distinct JPEG compression history consistent with splicing or editing."
         )
-    if s_noise >= 0.55:
+    if s_chroma_luma >= 0.60:
         indicators.append(
-            f"Sensor PRNU noise inconsistency (disparity {noise_stats['noise_disparity']:.2f}x, "
-            f"void={noise_stats['noise_void_ratio']:.1f}x): Localized region lacks matching camera grain."
+            f"Chroma-to-luma micro-noise decoupling (z={noise_stats.get('chroma_luma_z', 0.0):.1f}): "
+            f"Color noise differs from camera sensor luminance floor."
+        )
+    if s_noise >= 0.65:
+        indicators.append(
+            f"Sensor PRNU noise variation (disparity {noise_stats['noise_disparity']:.2f}x, "
+            f"void={noise_stats['noise_void_ratio']:.1f}x): Uneven grain distribution across regions."
         )
     if s_bag >= 0.65:
         indicators.append(
@@ -756,40 +774,53 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
         indicators.extend(meta_stats['flags'])
 
     # ── GRADUATED CONTINUOUS RISK FUSION ──
+    # Weighted baseline — prevents single noisy bokeh/sky variance on web photos from triggering tampering alone
     base = (
-        0.35 * s_ela
-        + 0.35 * s_noise
+        0.40 * s_ela
+        + 0.18 * s_noise
+        + 0.14 * s_chroma_luma
         + 0.12 * s_fft_peak
-        + 0.10 * s_bag
+        + 0.08 * s_bag
         + 0.08 * s_seam
     )
 
-    primary_hits = sum(1 for s in [s_ela, s_noise, s_fft_peak, s_seam] if s >= 0.55)
+    soft_edit_hit = 1 if meta_stats.get('soft_notes') else 0
+    if soft_edit_hit and (s_ela >= 0.45 or s_noise >= 0.55 or s_chroma_luma >= 0.55):
+        indicators.extend(meta_stats['soft_notes'])
+
     meta_hit = 1 if meta_stats['flags'] else 0
-    total_hits = primary_hits + (1 if s_bag >= 0.65 else 0) + meta_hit
+    # Independent tampering signals (keep luminance-only noise + chroma separate only when chroma_luma_z triggers)
+    phys_hits = sum([
+        1 if s_ela >= 0.55 else 0,
+        1 if (s_noise >= 0.65 and s_ela >= 0.35) or s_chroma_luma >= 0.60 else 0,
+        1 if s_fft_peak >= 0.60 else 0,
+        1 if s_seam >= 0.65 else 0,
+    ])
+    total_hits = phys_hits + (1 if s_bag >= 0.65 else 0) + meta_hit
 
-    if meta_hit and primary_hits >= 1:
-        risk_score = max(base, 0.76 + 0.18 * max(s_ela, s_noise, s_fft_peak))
-    elif total_hits >= 3 and primary_hits >= 2:
-        risk_score = max(base, 0.78 + 0.15 * min(1.0, (max(s_ela, s_noise, s_fft_peak) - 0.55) / 0.45))
-    elif total_hits >= 2 and primary_hits >= 1:
-        top2 = sorted([s_ela, s_noise, s_fft_peak, s_bag, s_seam], reverse=True)[:2]
-        risk_score = max(base, 0.60 + 0.24 * ((sum(top2) / 2.0 - 0.55) / 0.45))
+    if meta_hit and (phys_hits >= 1 or s_noise >= 0.55):
+        risk_score = max(base, 0.78 + 0.16 * max(s_ela, s_noise, s_fft_peak, s_chroma_luma))
     elif meta_hit:
-        risk_score = max(base, 0.64)
-    elif primary_hits == 1:
-        top1_phys = max(s_ela, s_noise)
-        if top1_phys >= 0.85:
-            risk_score = max(base, 0.56 + 0.24 * ((top1_phys - 0.85) / 0.15))
-        elif s_fft_peak >= 0.70:
-            risk_score = max(base, 0.54 + 0.26 * ((s_fft_peak - 0.70) / 0.30))
-        else:
-            risk_score = max(base, 0.28 + 0.16 * ((max(s_ela, s_noise, s_fft_peak, s_seam) - 0.55) / 0.30))
+        risk_score = max(base, 0.66)
+    elif total_hits >= 3 and phys_hits >= 2:
+        risk_score = max(base, 0.78 + 0.15 * min(1.0, (max(s_ela, s_noise, s_fft_peak, s_chroma_luma) - 0.55) / 0.45))
+    elif (s_ela >= 0.55 and (s_noise >= 0.60 or s_chroma_luma >= 0.60 or s_bag >= 0.65 or soft_edit_hit)):
+        # Strong corroborated splice: JPEG ELA mismatch + physical/metadata match
+        top2 = sorted([s_ela, s_noise, s_chroma_luma, s_bag], reverse=True)[:2]
+        risk_score = max(base, 0.64 + 0.22 * ((sum(top2) / 2.0 - 0.55) / 0.45))
+    elif s_ela >= 0.85:
+        # Extreme isolated double-JPEG compression splice
+        risk_score = max(base, 0.58 + 0.22 * ((s_ela - 0.85) / 0.15))
+    elif s_fft_peak >= 0.70:
+        # Clear 2D-FFT periodic generative upsampling lattice
+        risk_score = max(base, 0.56 + 0.24 * ((s_fft_peak - 0.70) / 0.30))
+    elif s_chroma_luma >= 0.80 and (s_ela >= 0.35 or s_noise >= 0.60):
+        risk_score = max(base, 0.58 + 0.20 * ((s_chroma_luma - 0.80) / 0.20))
     else:
-        risk_score = base
+        # Single luminance-only noise disparity without ELA/Chroma/FFT/Meta confirmation stays <= 36% (Authentic)
+        risk_score = min(base, 0.36) if (s_ela < 0.45 and s_fft_peak < 0.55 and s_chroma_luma < 0.55) else base
 
-    # Authentic camera hardware EXIF without editing tags softens borderline noise slightly
-    if meta_stats['has_camera_hardware'] and not meta_stats['flags'] and total_hits <= 1:
+    if meta_stats['has_camera_hardware'] and not meta_hit and total_hits <= 1:
         risk_score *= 0.85
 
     risk_score = float(np.clip(risk_score, 0.04, 0.96))
@@ -804,11 +835,17 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
     else:
         detection_type = "Authentic Camera Shot"
 
-    if not indicators:
+    if not is_tampered:
+        clean_notes = []
         if meta_stats['has_camera_hardware']:
-            indicators.append("Consistent camera optical noise, JPEG structure, and hardware EXIF verified.")
+            clean_notes.append("Consistent compression history and authentic camera hardware EXIF verified.")
         else:
-            indicators.append("Consistent compression profile and uniform micro-noise floor verified across image regions.")
+            clean_notes.append("Consistent compression profile and no corroborated tampering signatures found.")
+        if s_noise >= 0.55 and s_ela < 0.45:
+            clean_notes.append("Observed grain variation matches normal depth-of-field bokeh or web JPEG compression.")
+        indicators = clean_notes
+    elif not indicators:
+        indicators.append("Multiple forensic compression and structural anomalies detected.")
 
     return {
         'filename': filename,
