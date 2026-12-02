@@ -20,6 +20,8 @@ import os
 import sys
 import io
 import math
+import zlib
+import struct
 import base64
 import numpy as np
 from PIL import Image, ImageChops, ImageEnhance, ExifTags
@@ -330,12 +332,23 @@ def compute_noise_residual(gray_img: np.ndarray, rgb_img: np.ndarray = None):
     ) / 6.0
 
     if rgb_img is not None and rgb_img.shape[:2] == (H, W):
-        rg = rgb_img[..., 0] - rgb_img[..., 1]
-        imm_c = (
-            rg[:-2, :-2] - 2.0 * rg[:-2, 1:-1] + rg[:-2, 2:]
-            - 2.0 * rg[1:-1, :-2] + 4.0 * rg[1:-1, 1:-1] - 2.0 * rg[1:-1, 2:]
-            + rg[2:, :-2] - 2.0 * rg[2:, 1:-1] + rg[2:, 2:]
-        ) / 6.0
+        # Step-2 chroma difference survives JPEG 4:2:0 2x2 chroma subsampling
+        H2, W2 = (H // 2) * 2, (W // 2) * 2
+        rg = rgb_img[:H2, :W2, 0] - rgb_img[:H2, :W2, 1]
+        rg_ds = 0.25 * (rg[0::2, 0::2] + rg[0::2, 1::2] + rg[1::2, 0::2] + rg[1::2, 1::2]) if (H2 >= 8 and W2 >= 8) else rg
+        if rg_ds.shape[0] >= 4 and rg_ds.shape[1] >= 4:
+            imm_c_ds = (
+                rg_ds[:-2, :-2] - 2.0 * rg_ds[:-2, 1:-1] + rg_ds[:-2, 2:]
+                - 2.0 * rg_ds[1:-1, :-2] + 4.0 * rg_ds[1:-1, 1:-1] - 2.0 * rg_ds[1:-1, 2:]
+                + rg_ds[2:, :-2] - 2.0 * rg_ds[2:, 1:-1] + rg_ds[2:, 2:]
+            ) / 6.0
+            # Upsample back to pixel grid by nearest neighbor so coordinates align cleanly with `imm`
+            imm_c = np.repeat(np.repeat(imm_c_ds, 2, axis=0), 2, axis=1)
+            # Pad or trim to match imm shape (H-2, W-2)
+            ih, iw = imm.shape
+            imm_c = np.pad(imm_c, ((0, max(0, ih - imm_c.shape[0])), (0, max(0, iw - imm_c.shape[1]))), mode='edge')[:ih, :iw]
+        else:
+            imm_c = imm
     else:
         imm_c = imm
 
@@ -378,7 +391,8 @@ def compute_noise_residual(gray_img: np.ndarray, rgb_img: np.ndarray = None):
             'noise_disparity': 1.0,
             'noise_dev_z': 0.0,
             'noise_void_ratio': 1.0,
-            'chroma_disparity': 1.0
+            'chroma_disparity': 1.0,
+            'chroma_luma_z': 0.0
         }
 
     arr = np.array(block_sigmas, dtype=np.float32)
@@ -391,7 +405,8 @@ def compute_noise_residual(gray_img: np.ndarray, rgb_img: np.ndarray = None):
             'noise_disparity': 1.0,
             'noise_dev_z': 0.0,
             'noise_void_ratio': 1.0,
-            'chroma_disparity': 1.0
+            'chroma_disparity': 1.0,
+            'chroma_luma_z': 0.0
         }
 
     p92 = float(np.percentile(arr, 92))
@@ -408,17 +423,26 @@ def compute_noise_residual(gray_img: np.ndarray, rgb_img: np.ndarray = None):
 
     carr = np.array(block_csigmas, dtype=np.float32)
     cmed_s = float(np.median(carr))
-    if cmed_s >= 0.25:
-        chroma_disparity = max(1.0, float(np.percentile(carr, 92) / max(float(np.percentile(carr, 8)), 0.12)))
+    chroma_disparity = (
+        max(1.0, float(np.percentile(carr, 92) / max(float(np.percentile(carr, 8)), 0.12)))
+        if cmed_s >= 0.28 else 1.0
+    )
+    if cmed_s >= 0.14:
+        # Per-block Chroma-to-Luma noise coupling ratio: stable across real camera regions, shifts on AI edits
+        cl_ratios = carr / np.maximum(arr, 0.20)
+        cl_med = float(np.median(cl_ratios))
+        cl_mad = float(np.median(np.abs(cl_ratios - cl_med))) * 1.4826
+        chroma_luma_z = float(np.max(np.abs(cl_ratios - cl_med)) / max(cl_mad, 0.22 * cl_med, 0.10))
     else:
-        chroma_disparity = 1.0
+        chroma_luma_z = 0.0
 
     return {
         'noise_std': round(med_s, 3),
         'noise_disparity': round(noise_disparity, 3),
         'noise_dev_z': round(noise_dev_z, 2),
         'noise_void_ratio': round(noise_void_ratio, 2),
-        'chroma_disparity': round(chroma_disparity, 3)
+        'chroma_disparity': round(chroma_disparity, 3),
+        'chroma_luma_z': round(chroma_luma_z, 2)
     }
 
 
@@ -483,21 +507,97 @@ def compute_bag_consistency(gray_img: np.ndarray):
     }
 
 
-def parse_metadata(image: Image.Image):
+def _extract_container_metadata_blobs(raw_bytes: bytes) -> list:
     """
-    Inspects EXIF tags, PNG text chunks, and XMP/C2PA blocks for authentic
-    camera hardware vs photo editors and generative AI signatures.
+    Safely extracts metadata segments (JPEG APP1..APP15 / COM / JUMBF C2PA,
+    PNG tEXt / zTXt / iTXt / caBX / eXIf, WebP EXIF/XMP) without reading
+    raw compressed pixel streams (prevents false-positive matches in pixel data).
+    """
+    blobs = []
+    if not raw_bytes or len(raw_bytes) < 12:
+        return blobs
+
+    # 1. JPEG APP segments (0xFFE0..0xFFEF, 0xFFFE COM) prior to 0xFFDA SOS
+    if raw_bytes[:2] == b'\xff\xd8':
+        pos = 2
+        n = len(raw_bytes)
+        while pos + 4 <= n:
+            if raw_bytes[pos] != 0xFF:
+                pos += 1
+                continue
+            marker = raw_bytes[pos + 1]
+            # Standalone markers (SOI/EOI/RST)
+            if marker == 0xD9 or marker == 0xDA:  # EOI or SOS (pixel entropy starts here)
+                break
+            if 0xD0 <= marker <= 0xD7 or marker == 0x00 or marker == 0xFF:
+                pos += 2
+                continue
+            seg_len = struct.unpack('>H', raw_bytes[pos + 2:pos + 4])[0]
+            if seg_len < 2 or pos + 2 + seg_len > n:
+                break
+            if (0xE0 <= marker <= 0xEF) or marker == 0xFE:
+                blobs.append((f"APP{marker - 0xE0}" if marker != 0xFE else "COM", raw_bytes[pos + 4:pos + 2 + seg_len]))
+            pos += 2 + seg_len
+
+    # 2. PNG chunks (skip IDAT compressed pixels)
+    elif raw_bytes[:8] == b'\x89PNG\r\n\x1a\n':
+        pos = 8
+        n = len(raw_bytes)
+        while pos + 12 <= n:
+            c_len = struct.unpack('>I', raw_bytes[pos:pos + 4])[0]
+            c_type = raw_bytes[pos + 4:pos + 8].decode('latin1', errors='ignore')
+            data_start = pos + 8
+            data_end = data_start + c_len
+            if data_end + 4 > n:
+                break
+            if c_type == 'IEND':
+                break
+            if c_type in ('tEXt', 'iTXt', 'zTXt', 'caBX', 'eXIf'):
+                chunk_data = raw_bytes[data_start:data_end]
+                if c_type == 'zTXt' and b'\x00' in chunk_data:
+                    try:
+                        sep = chunk_data.index(b'\x00')
+                        decomp = zlib.decompress(chunk_data[sep + 2:])
+                        chunk_data = chunk_data[:sep + 1] + decomp
+                    except Exception:
+                        pass
+                blobs.append((c_type, chunk_data))
+            pos = data_end + 4
+
+    # 3. RIFF WebP chunks (skip VP8/VP8L pixel bitstream)
+    elif raw_bytes[:4] == b'RIFF' and raw_bytes[8:12] == b'WEBP':
+        pos = 12
+        n = len(raw_bytes)
+        while pos + 8 <= n:
+            c_id = raw_bytes[pos:pos + 4].decode('latin1', errors='ignore')
+            c_len = struct.unpack('<I', raw_bytes[pos + 4:pos + 8])[0]
+            data_end = min(n, pos + 8 + c_len)
+            if c_id in ('EXIF', 'XMP '):
+                blobs.append((c_id.strip(), raw_bytes[pos + 8:data_end]))
+            pos = data_end + (c_len % 2)
+
+    return blobs
+
+
+def parse_metadata(image: Image.Image, raw_bytes: bytes = None):
+    """
+    Inspects EXIF tags, PNG text chunks, binary JPEG APP11/PNG caBX C2PA JUMBF
+    Content Credentials, and XMP provenance assertions.
+    Carefully distinguishes authentic camera capture C2PA from AI generation/editing.
     """
     flags = []
     software_tag = None
     has_camera_hardware = False
+    c2pa_present = False
 
     ai_edit_cues = [
-        'photoshop', 'gimp', 'stable diffusion', 'midjourney', 'dall-e',
-        'flux', 'comfyui', 'c2pa', 'adobe firefly', 'generative fill',
+        'photoshop', 'gimp', 'stable diffusion', 'midjourney', 'dall-e', 'dall·e',
+        'flux', 'comfyui', 'adobe firefly', 'generative fill', 'generative expand',
         'trainedalgorithmicmedia', 'compositewithtrainedalgorithmicmedia',
+        'made with google ai', 'magic editor', 'reimagine',
+        'openai', 'chatgpt', 'gpt-4o', 'imagen', 'claude', 'anthropic',
         'picsart', 'faceapp', 'remini', 'snapseed', 'facetune',
-        'lightroom', 'canva', 'imagen', 'invokeai', 'automatic1111'
+        'lightroom', 'canva', 'invokeai', 'automatic1111'
     ]
 
     try:
@@ -520,7 +620,7 @@ def parse_metadata(image: Image.Image):
     except Exception:
         pass
 
-    # Check PNG info chunks & embedded XMP / C2PA blocks
+    # Check PIL PNG/XMP info dict
     try:
         info = getattr(image, 'info', {}) or {}
         for k, v in info.items():
@@ -537,6 +637,35 @@ def parse_metadata(image: Image.Image):
     except Exception:
         pass
 
+    # Binary C2PA / JUMBF / XMP container inspection (APP11 JUMBF, PNG caBX, WebP XMP)
+    if raw_bytes is None:
+        img_path = getattr(image, 'filename', None)
+        if img_path and os.path.isfile(img_path):
+            try:
+                with open(img_path, 'rb') as fp:
+                    raw_bytes = fp.read(2 * 1024 * 1024)
+            except Exception:
+                raw_bytes = None
+
+    if raw_bytes:
+        for seg_name, blob in _extract_container_metadata_blobs(raw_bytes):
+            txt = blob.decode('utf-8', errors='ignore').lower()
+            # Filter printable ASCII/UTF-8 tokens as well in binary JUMBF manifests
+            is_c2pa_box = ('c2pa' in txt or 'jumb' in txt or seg_name == 'caBX')
+            if is_c2pa_box:
+                c2pa_present = True
+
+            # Check explicit AI/editor assertions inside metadata segment / C2PA manifest
+            matched_cues = [cue for cue in ai_edit_cues if cue in txt]
+            if matched_cues:
+                label = matched_cues[0]
+                if is_c2pa_box:
+                    flags.append(f"C2PA Content Credentials indicate AI / edited provenance ('{label}' in {seg_name})")
+                else:
+                    flags.append(f"AI / editing metadata assertion ('{label}') detected in {seg_name} container")
+            elif is_c2pa_box and 'digitalcapture' not in txt and ('edited' in txt or 'created' in txt or 'algorithmic' in txt):
+                flags.append(f"C2PA Content Credentials indicate synthetic/edited origin ({seg_name})")
+
     # Deduplicate flags preserving order
     seen = set()
     unique_flags = []
@@ -548,11 +677,12 @@ def parse_metadata(image: Image.Image):
     return {
         'software': software_tag,
         'has_camera_hardware': has_camera_hardware,
+        'c2pa_present': c2pa_present,
         'flags': unique_flags[:3]
     }
 
 
-def analyze_image_forensics(image: Image.Image, filename: str = "image.png") -> dict:
+def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw_bytes: bytes = None) -> dict:
     """
     Full multi-signal forensic inspection of a standalone image.
     Returns graduated, physics-calibrated risk probabilities (never snapping
@@ -564,7 +694,7 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png") -> 
     # 1. Texture-normalized Multi-Quality ELA (also produces heatmap)
     ela_stats, ela_heatmap_b64, _, _ = compute_ela(image)
 
-    # 2. Native-resolution smooth-patch PRNU & chroma noise consistency
+    # 2. Native-resolution smooth-patch PRNU & chroma-luma noise consistency
     noise_stats = compute_noise_residual(native_gray, native_rgb)
 
     # 3. Native-resolution 8x8 JPEG Block Artifact Grid (BAG) consistency
@@ -576,8 +706,8 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png") -> 
     # 5. Bokeh-safe edge halo consistency
     lap_stats = compute_laplacian_gradients(native_gray)
 
-    # 6. Deep EXIF / XMP / PNG metadata inspection
-    meta_stats = parse_metadata(image)
+    # 6. Deep EXIF / XMP / PNG / Binary C2PA JUMBF metadata inspection
+    meta_stats = parse_metadata(image, raw_bytes=raw_bytes)
 
     # ── CONTINUOUS CALIBRATED SUB-SCORES [0, 1] ──
     s_ela_disp = _sigmoid((ela_stats['tile_disparity_ratio'] - 2.30) / 0.40)
@@ -589,7 +719,8 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png") -> 
     s_noise_z = _sigmoid((noise_stats['noise_dev_z'] - 3.5) / 0.85)
     s_noise_void = _sigmoid((noise_stats['noise_void_ratio'] - 2.40) / 0.50)
     s_chroma = _sigmoid((noise_stats['chroma_disparity'] - 2.65) / 0.55)
-    s_noise_peak = max(s_noise_z, s_noise_void)
+    s_chroma_luma = _sigmoid((noise_stats.get('chroma_luma_z', 0.0) - 3.8) / 0.90)
+    s_noise_peak = max(s_noise_z, s_noise_void, s_chroma_luma)
     s_noise = max(s_noise_peak * 0.92 + 0.08 * s_noise_disp, 0.65 * s_noise_disp + 0.35 * s_chroma)
 
     s_bag = _sigmoid((bag_stats['bag_disparity'] - 0.85) / 0.14) if bag_stats['bag_strength'] >= 0.30 else 0.05

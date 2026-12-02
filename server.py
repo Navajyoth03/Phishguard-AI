@@ -1590,6 +1590,7 @@ def analyze_image_file():
 
     t0 = time.time()
     img = None
+    raw_bytes = None
     filename = "uploaded_image.png"
 
     try:
@@ -1598,7 +1599,8 @@ def analyze_image_file():
             file_obj = request.files.get('image') or request.files.get('file')
             if file_obj and file_obj.filename:
                 filename = file_obj.filename
-                img = Image.open(file_obj.stream)
+                raw_bytes = file_obj.read()
+                img = Image.open(io.BytesIO(raw_bytes))
 
         # 2. JSON Payload
         elif request.is_json or request.data:
@@ -1625,14 +1627,15 @@ def analyze_image_file():
                     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PhishGuard-Forensics/3.0'}
                     resp = requests.get(target_url, headers=headers, timeout=12)
                     if resp.status_code == 200:
-                        img = Image.open(io.BytesIO(resp.content))
+                        raw_bytes = resp.content
+                        img = Image.open(io.BytesIO(raw_bytes))
                     else:
                         return jsonify({"error": f"Failed to download image (HTTP {resp.status_code})", "success": False}), 400
 
         if img is None:
             return jsonify({"error": "No image file, base64 payload, or image URL provided.", "success": False}), 400
 
-        res = image_forensics.analyze_image_forensics(img, filename=filename)
+        res = image_forensics.analyze_image_forensics(img, filename=filename, raw_bytes=raw_bytes)
         res['latency_ms'] = round((time.time() - t0) * 1000, 1)
         res['success'] = True
         return jsonify(res)
