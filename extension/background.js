@@ -129,11 +129,23 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
     try {
       const backend = await resolveActiveBackend();
-      const res = await fetch(`${backend.url}/analyze_image_file`, {
+      const reqBody = JSON.stringify({ image_url: imgUrl });
+      let res = await fetch(`${backend.url}/analyze_image_file`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image_url: imgUrl })
+        body: reqBody,
+        signal: AbortSignal.timeout(45000)
       });
+
+      if (res.status === 502 || res.status === 503) {
+        await sleep(3000);
+        res = await fetch(`${backend.url}/analyze_image_file`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: reqBody,
+          signal: AbortSignal.timeout(45000)
+        });
+      }
 
       if (!res.ok) {
         throw new Error(`Server returned HTTP ${res.status}`);
@@ -160,12 +172,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
           data: data
         }).catch(() => {});
 
-        // Update badge on active tab
-        chrome.action.setBadgeText({ tabId: tab.id, text: `${pct}%` });
-        chrome.action.setBadgeBackgroundColor({
-          tabId: tab.id,
-          color: isTampered ? '#EF4444' : '#10B981'
-        });
+        // Update badge safely on active tab (handles closed/navigated tabs without throwing)
+        setBadge(tab.id, `${pct}%`, isTampered ? '#EF4444' : '#10B981');
       }
 
       try {
@@ -180,7 +188,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       } catch (e) {}
 
     } catch (err) {
-      console.error('[PhishGuard] Context menu image analysis failed:', err);
+      console.warn('[PhishGuard] Context menu image analysis note:', err.message || err);
       if (tab && tab.id) {
         chrome.tabs.sendMessage(tab.id, {
           action: 'showImageForensicsToast',
@@ -430,7 +438,7 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
           }
         });
       } catch (cloudErr) {
-        console.error('[PhishGuard] Cloud failover also failed:', cloudErr.message);
+        console.warn('[PhishGuard] Cloud failover also failed:', cloudErr.message);
       }
     }
   }
