@@ -789,10 +789,11 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
         indicators.extend(meta_stats['soft_notes'])
 
     meta_hit = 1 if meta_stats['flags'] else 0
-    # Independent tampering signals (keep luminance-only noise + chroma separate only when chroma_luma_z triggers)
+    # Independent tampering signals (chroma decoupling requires native non-thumbnail resolution & sensor floor or ELA)
+    chroma_confirmed = (s_chroma_luma >= 0.60 and (s_ela >= 0.35 or (min(H_orig, W_orig) >= 360 and noise_stats['noise_std'] >= 0.45 and noise_stats.get('chroma_luma_z', 0.0) >= 10.0)))
     phys_hits = sum([
         1 if s_ela >= 0.55 else 0,
-        1 if (s_noise >= 0.65 and s_ela >= 0.35) or s_chroma_luma >= 0.60 else 0,
+        1 if (s_noise >= 0.65 and s_ela >= 0.35) or chroma_confirmed else 0,
         1 if s_fft_peak >= 0.60 else 0,
         1 if s_seam >= 0.65 else 0,
     ])
@@ -814,11 +815,11 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
     elif s_fft_peak >= 0.70:
         # Clear 2D-FFT periodic generative upsampling lattice
         risk_score = max(base, 0.56 + 0.24 * ((s_fft_peak - 0.70) / 0.30))
-    elif s_chroma_luma >= 0.80 and (s_ela >= 0.35 or s_noise >= 0.60):
-        risk_score = max(base, 0.58 + 0.20 * ((s_chroma_luma - 0.80) / 0.20))
+    elif s_chroma_luma >= 0.85 and (s_ela >= 0.40 or (min(H_orig, W_orig) >= 360 and noise_stats['noise_std'] >= 0.45 and noise_stats.get('chroma_luma_z', 0.0) >= 12.0)):
+        risk_score = max(base, 0.58 + 0.20 * ((s_chroma_luma - 0.85) / 0.15))
     else:
-        # Single luminance-only noise disparity without ELA/Chroma/FFT/Meta confirmation stays <= 36% (Authentic)
-        risk_score = min(base, 0.36) if (s_ela < 0.45 and s_fft_peak < 0.55 and s_chroma_luma < 0.55) else base
+        # Single luminance/thumbnail variation without ELA/FFT/Meta confirmation stays <= 36% (Authentic)
+        risk_score = min(base, 0.36) if (s_ela < 0.45 and s_fft_peak < 0.55 and not chroma_confirmed) else base
 
     if meta_stats['has_camera_hardware'] and not meta_hit and total_hits <= 1:
         risk_score *= 0.85
