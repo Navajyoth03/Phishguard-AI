@@ -7,7 +7,16 @@
   let isCapturingAudio = false;
 
   function captureAudioSnippet(videoEl) {
-    if (!videoEl || isCapturingAudio || videoEl.paused || videoEl.ended) return;
+    if (
+      !videoEl || isCapturingAudio || videoEl.paused || videoEl.ended ||
+      videoEl.muted || videoEl.volume === 0 || videoEl.readyState < 2
+    ) {
+      return;
+    }
+    const rect = videoEl.getBoundingClientRect();
+    if (rect.width < 120 || rect.height < 90) return;
+
+    const captureUrl = window.location.href;
     try {
       if (typeof videoEl.captureStream !== 'function') return;
       const stream = videoEl.captureStream();
@@ -26,13 +35,27 @@
       recorder.onstop = () => {
         isCapturingAudio = false;
         if (chunks.length === 0) return;
+        if (
+          !videoEl || videoEl.paused || videoEl.ended ||
+          videoEl.muted || window.location.href !== captureUrl
+        ) {
+          return;
+        }
         const blob = new Blob(chunks, { type: 'audio/webm' });
         const reader = new FileReader();
         reader.onloadend = () => {
-          chrome.runtime.sendMessage({
-            action: 'audioPlaybackSnippet',
-            audio_base64: reader.result
-          }).catch(() => {});
+          if (!chrome?.runtime?.id) {
+            if (monitorInterval) clearInterval(monitorInterval);
+            return;
+          }
+          try {
+            chrome.runtime.sendMessage({
+              action: 'audioPlaybackSnippet',
+              audio_base64: reader.result
+            }).catch(() => {});
+          } catch (_) {
+            if (monitorInterval) clearInterval(monitorInterval);
+          }
         };
         reader.readAsDataURL(blob);
       };
@@ -53,17 +76,26 @@
     const rect = videoEl.getBoundingClientRect();
     if (rect.width < 120 || rect.height < 90) return;
 
-    chrome.runtime.sendMessage({
-      action: 'videoPlaybackStarted',
-      rect: {
-        x: Math.max(0, rect.left),
-        y: Math.max(0, rect.top),
-        width: rect.width,
-        height: rect.height,
-        viewport_width: window.innerWidth,
-        viewport_height: window.innerHeight
-      }
-    }).catch(() => {});
+    if (!chrome?.runtime?.id) {
+      if (monitorInterval) clearInterval(monitorInterval);
+      return;
+    }
+
+    try {
+      chrome.runtime.sendMessage({
+        action: 'videoPlaybackStarted',
+        rect: {
+          x: Math.max(0, rect.left),
+          y: Math.max(0, rect.top),
+          width: rect.width,
+          height: rect.height,
+          viewport_width: window.innerWidth,
+          viewport_height: window.innerHeight
+        }
+      }).catch(() => {});
+    } catch (_) {
+      if (monitorInterval) clearInterval(monitorInterval);
+    }
   }
 
   function startMonitoring(videoEl) {
@@ -107,6 +139,15 @@
       monitorInterval = null;
     }
   }, true);
+
+  // Stop stale timers when YouTube SPA navigates to non-video tabs (e.g. /posts)
+  window.addEventListener('yt-navigate-start', () => {
+    if (monitorInterval) {
+      clearInterval(monitorInterval);
+      monitorInterval = null;
+    }
+    activeVideoEl = null;
+  });
 
   // ── IN-PAGE FLOATING FORENSICS HUD ─────────────────────────────
   function getOrCreateHUD() {

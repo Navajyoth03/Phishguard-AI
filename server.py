@@ -1029,7 +1029,7 @@ def analyze_audio(url: str, text: str, dom_features: dict = None, audio_bytes: b
                 feat_vec = np.array([
                     1.0,  # has_audio
                     0.0,
-                    1.0 if spec['vocoder_cutoff_detected'] else 0.0,
+                    1.0 if spec.get('vocoder_comb_detected', spec.get('vocoder_cutoff_detected', False)) else 0.0,
                     1.0 if rep['is_deepfake'] else 0.0,
                     1.0,  # has_web_audio
                     min(float(pitch['jitter_pct']) / 2.5, 1.0),
@@ -1043,6 +1043,9 @@ def analyze_audio(url: str, text: str, dom_features: dict = None, audio_bytes: b
 
                 emb = np.dot(feat_vec, W_AUD)
                 emb = emb / (np.linalg.norm(emb) + 1e-8)
+
+                if not rep['is_deepfake'] and is_legit:
+                    risk = min(risk, 0.08)
 
                 print(f"  [Live Audio Forensics] Analyzed {rep['duration_seconds']}s audio -> Deepfake Risk: {risk:.1%}")
                 return {
@@ -1499,7 +1502,7 @@ def analyze():
         active_modalities['text'] = t_res
     if dom_features.get('has_video') or vid_res.get('risk_score', 0) > 0.25 or (video_frames and len(video_frames) >= 2):
         active_modalities['video'] = vid_res
-    if dom_features.get('has_audio') or aud_res.get('risk_score', 0) > 0.35:
+    if dom_features.get('has_audio') or aud_res.get('risk_score', 0) > 0.35 or audio_bytes is not None:
         active_modalities['audio'] = aud_res
     if dom_features.get('num_images', 0) > 0 or img_res.get('risk_score', 0) > 0.20:
         active_modalities['image'] = img_res

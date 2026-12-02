@@ -194,6 +194,9 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 // ── TAB ANALYSIS ──────────────────────────────────────────────
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (changeInfo.url || changeInfo.status === 'loading') {
+    delete activeTabAudioSnippets[tabId];
+  }
   if (changeInfo.status !== 'complete') return;
   if (!tab.url) return;
   if (!tab.url.startsWith('http://') && !tab.url.startsWith('https://') && !tab.url.startsWith('file://')) return;
@@ -289,11 +292,15 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
           const hasAlarmAudio = audioSrcs.some(src => /alarm|siren|alert|warning|beep|emergency|police|critical/.test(src));
           const hasTtsAudio = audioSrcs.some(src => /tts|speech|voice|synthesiz|say/.test(src));
           const hasWebAudio = typeof window.AudioContext !== 'undefined' || typeof window.webkitAudioContext !== 'undefined';
+          const isMediaPlaying = Array.from(document.querySelectorAll('video, audio')).some(
+            m => !m.paused && !m.ended && !m.muted && m.volume > 0 && m.readyState >= 2
+          );
 
           let features = {
             has_video: hasVideo,
             frames_captured: frames.length,
             has_audio: hasAudio,
+            is_media_playing: isMediaPlaying,
             has_autoplay_audio: hasAutoplayAudio,
             has_alarm_audio: hasAlarmAudio,
             has_tts_audio: hasTtsAudio,
@@ -336,6 +343,10 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
     } catch (capErr) {
       console.warn('[PhishGuard] Tab capture fallback note:', capErr.message);
     }
+  }
+
+  if (!liveAudio && !domFeatures.is_media_playing) {
+    delete activeTabAudioSnippets[tabId];
   }
 
   const payload = {
@@ -411,22 +422,21 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
 
   if (data.status === 'ignored') return;
 
-  // Retain Peak Video Threat across continuous playback throughout the video
-  if (liveVideoFrames && liveVideoFrames.length > 0) {
-    const existing = await chrome.storage.local.get([tabId.toString()]);
-    const old = existing[tabId.toString()];
-    if (old && old.individual_risks?.video) {
-      const prevVideoRisk = old.individual_risks.video || 0;
-      const currentVideoRisk = data.individual_risks?.video || 0;
-      if (prevVideoRisk > currentVideoRisk) {
-        data.individual_risks.video = prevVideoRisk;
-        if (old.final_risk_score > data.final_risk_score) {
-          data.final_risk_score = old.final_risk_score;
-          data.risk_level = old.risk_level;
-        }
-        if (old.video_indicators && old.video_indicators.length > 0) {
-          data.video_indicators = Array.from(new Set([...old.video_indicators, ...(data.video_indicators || [])]));
-        }
+  // Retain Peak Video Threat across continuous playback on the same page URL
+  const existing = await chrome.storage.local.get([tabId.toString()]);
+  const old = existing[tabId.toString()];
+  if (old && old.url === tab.url && old.individual_risks?.video) {
+    const prevVideoRisk = old.individual_risks.video || 0;
+    const currentVideoRisk = data.individual_risks?.video || 0;
+    if (!liveVideoFrames || liveVideoFrames.length === 0 || prevVideoRisk > currentVideoRisk) {
+      if (!data.individual_risks) data.individual_risks = {};
+      data.individual_risks.video = Math.max(prevVideoRisk, currentVideoRisk);
+      if (old.final_risk_score > data.final_risk_score) {
+        data.final_risk_score = old.final_risk_score;
+        data.risk_level = old.risk_level;
+      }
+      if (old.video_indicators && old.video_indicators.length > 0) {
+        data.video_indicators = Array.from(new Set([...old.video_indicators, ...(data.video_indicators || [])]));
       }
     }
   }
@@ -574,20 +584,21 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   // ── AUTOMATIC LIVE AUDIO PLAYBACK SCAN ────────────────────────
   if (request.action === 'audioPlaybackSnippet' && request.audio_base64 && sender.tab?.id) {
+    sendResponse({ received: true });
     const tabId = sender.tab.id;
     activeTabAudioSnippets[tabId] = request.audio_base64;
     (async () => {
       chrome.tabs.get(tabId, async (tab) => {
-        if (!chrome.runtime.lastError && tab && tab.url) {
-          await analyzeTab(tab.id, tab, null, null, request.audio_base64);
-        }
+        if (chrome.runtime.lastError || !tab || !tab.url) return;
+        await analyzeTab(tab.id, tab, null, null, request.audio_base64);
       });
     })();
-    return true;
+    return false;
   }
 
   // ── AUTOMATIC LIVE VIDEO PLAYBACK SCAN ────────────────────────
   if (request.action === 'videoPlaybackStarted' && sender.tab?.id) {
+    sendResponse({ received: true });
     const tabId = sender.tab.id;
     const windowId = sender.tab.windowId;
     (async () => {
@@ -611,7 +622,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         console.debug('[PhishGuard] Live video capture note:', err.message);
       }
     })();
-    return true;
+    return false;
   }
 });
 
@@ -637,6 +648,7 @@ async function appendHistory(entry) {
 
 // ── CLEANUP ───────────────────────────────────────────────────
 chrome.tabs.onRemoved.addListener((tabId) => {
+  delete activeTabAudioSnippets[tabId];
   try {
     chrome.storage.local.remove(tabId.toString(), () => {
       void chrome.runtime.lastError;
