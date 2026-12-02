@@ -3,46 +3,26 @@
 """
 PHISHGUARD - IMAGE FORENSICS & MANIPULATION ENGINE
 ===================================================
-Forensic multi-signal engine for detecting:
-  1. Fully AI-Generated Images (Stable Diffusion, Midjourney, DALL-E, Flux)
-  2. Localized Tampering, Splicing, Background Swaps & Inpainting (e.g., CASIA 2.0 style)
+Physics-calibrated multi-signal engine for detecting:
+  1. Localized Tampering, Splicing, Background Swaps & Inpainting (CASIA-style edits)
+  2. Fully AI-Generated Images (Stable Diffusion, Midjourney, DALL-E, Flux)
 
-Forensic signals:
-  - Error Level Analysis (ELA) with regional compression disparity
-  - 2D Fast Fourier Transform (FFT) spectral lattice & high-frequency power
-  - Discrete Laplacian boundary sharpness & edge gradient disparity
-  - High-frequency sensor noise (PRNU residual) consistency
-  - Metadata, EXIF, and software signature parsing
+Forensic signals (calibrated to avoid false alarms on blurry or sharp camera shots):
+  - Texture-normalized Multi-Quality Error Level Analysis (ELA Q=90 & Q=95)
+  - Native-resolution edge-masked Immerkær sensor PRNU & chrominance noise consistency
+  - Native-resolution 8x8 JPEG Block Artifact Grid (BAG) spatial consistency
+  - Hann-windowed 2D Fast Fourier Transform (FFT) upsampling lattice detection
+  - Edge boundary halo consistency (bokeh-safe; does not penalize lens depth-of-field)
+  - Deep metadata inspection (EXIF Hardware/Software, XMP/C2PA, PNG AI generation chunks)
 """
 
 import os
 import sys
 import io
+import math
 import base64
 import numpy as np
 from PIL import Image, ImageChops, ImageEnhance, ExifTags
-
-_clf = None
-_scaler = None
-_model_loaded = False
-
-def _load_ml_model():
-    global _clf, _scaler, _model_loaded
-    if _model_loaded:
-        return _clf, _scaler
-    try:
-        import joblib
-        base = os.path.dirname(os.path.abspath(__file__))
-        mdir = os.path.join(base, 'models', 'forensics_model')
-        c_path = os.path.join(mdir, 'classifier.joblib')
-        s_path = os.path.join(mdir, 'scaler.joblib')
-        if os.path.exists(c_path) and os.path.exists(s_path):
-            _clf = joblib.load(c_path)
-            _scaler = joblib.load(s_path)
-    except Exception:
-        pass
-    _model_loaded = True
-    return _clf, _scaler
 
 # Force UTF-8 on Windows
 if sys.platform == 'win32':
@@ -53,383 +33,654 @@ if sys.platform == 'win32':
         pass
 
 
+def _sigmoid(x: float) -> float:
+    """Numerically stable logistic mapping into (0, 1)."""
+    return 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(x)))))
+
+
+def _get_native_arrays(image: Image.Image, max_dim: int = 2048):
+    """
+    Extract native pixel arrays without bicubic resampling so micro-noise
+    and 8x8 JPEG block phases remain intact. For oversized photos (>max_dim),
+    extract an 8-aligned central crop.
+    """
+    rgb_img = image.convert('RGB')
+    W, H = rgb_img.size
+    arr = np.array(rgb_img, dtype=np.float32)
+
+    if max(H, W) > max_dim:
+        ch, cw = min(H, max_dim), min(W, max_dim)
+        y0 = ((H - ch) // 2 // 8) * 8
+        x0 = ((W - cw) // 2 // 8) * 8
+        native_rgb = arr[y0:y0 + ch, x0:x0 + cw]
+    else:
+        native_rgb = arr
+
+    native_gray = (
+        0.299 * native_rgb[..., 0]
+        + 0.587 * native_rgb[..., 1]
+        + 0.114 * native_rgb[..., 2]
+    )
+    return arr, native_rgb, native_gray
+
+
 def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
     """
-    Error Level Analysis (ELA).
-    Resaves image at a standard JPEG quality in memory and computes
-    pixel-level compression error disparity.
-    
+    Texture-Normalized Multi-Quality Error Level Analysis (ELA).
+    Resaves image at Q=90 and Q=95 and normalizes regional error by local
+    image gradient complexity so smooth sky vs detailed hair/clothes in authentic
+    camera photos does not trigger false tampering alerts.
+
     Returns:
-      ela_stats: dict of mean, std, max, tile disparity
+      stats: dict with mean_error, std_error, max_error, tile_disparity_ratio,
+             subject_bg_disparity, ela_z
       heatmap_b64: base64-encoded PNG of the amplified difference map
-      ela_array: float32 numpy array of difference magnitudes
+      gray_diff: 2D float32 array of Q=90 difference magnitudes
+      heatmap_img: PIL.Image of amplified ELA map
     """
-    # Convert image to RGB
     orig_rgb = image.convert('RGB')
-    
-    # Save to in-memory buffer at specified JPEG quality
-    buf = io.BytesIO()
-    orig_rgb.save(buf, format='JPEG', quality=quality)
-    buf.seek(0)
-    resaved = Image.open(buf)
-    
-    # Compute absolute difference
-    diff = ImageChops.difference(orig_rgb, resaved)
-    
-    # Convert to numpy arrays for forensic mathematics
-    diff_arr = np.array(diff, dtype=np.float32)
-    gray_diff = np.mean(diff_arr, axis=2) # 2D error magnitude
-    
+    W, H = orig_rgb.size
+    orig_arr = np.array(orig_rgb, dtype=np.float32)
+    gray = 0.299 * orig_arr[..., 0] + 0.587 * orig_arr[..., 1] + 0.114 * orig_arr[..., 2]
+
+    # Standard Q=90 ELA
+    buf90 = io.BytesIO()
+    orig_rgb.save(buf90, format='JPEG', quality=quality)
+    buf90.seek(0)
+    resaved90 = Image.open(buf90)
+    diff = ImageChops.difference(orig_rgb, resaved90)
+    gray_diff = np.mean(np.array(diff, dtype=np.float32), axis=2)
+
+    # Secondary Q=95 ELA (catches high-quality Q=96+ or PNG patches pasted into Q=85 photos)
+    buf95 = io.BytesIO()
+    orig_rgb.save(buf95, format='JPEG', quality=95)
+    buf95.seek(0)
+    diff95 = ImageChops.difference(orig_rgb, Image.open(buf95))
+    gray_diff95 = np.mean(np.array(diff95, dtype=np.float32), axis=2)
+
     ela_mean = float(np.mean(gray_diff))
     ela_std = float(np.std(gray_diff))
     ela_max = float(np.max(gray_diff))
-    
-    # Tile-based disparity (4x4 grid across image)
-    H, W = gray_diff.shape
-    tile_h, tile_w = max(4, H // 4), max(4, W // 4)
-    tile_stds = []
-    tile_means = []
-    
-    for r in range(4):
-        for c in range(4):
-            patch = gray_diff[r * tile_h:(r + 1) * tile_h, c * tile_w:(c + 1) * tile_w]
-            if patch.size > 0:
-                tile_stds.append(float(np.std(patch)))
-                tile_means.append(float(np.mean(patch)))
-                
-    min_tile_std = max(min(tile_stds) if tile_stds else 1.0, 0.1)
-    max_tile_std = max(tile_stds) if tile_stds else 1.0
-    ela_disparity_ratio = float(max_tile_std / min_tile_std)
-    
-    # Central subject vs perimeter background disparity
-    cy1, cy2 = int(H * 0.20), int(H * 0.80)
-    cx1, cx2 = int(W * 0.20), int(W * 0.80)
-    center_patch = gray_diff[cy1:cy2, cx1:cx2]
-    
-    bg_mask = np.ones((H, W), dtype=bool)
-    bg_mask[cy1:cy2, cx1:cx2] = False
-    bg_patch = gray_diff[bg_mask]
-    
-    center_mean = float(np.mean(center_patch)) if center_patch.size > 0 else 0.0
-    bg_mean = float(np.mean(bg_patch)) if bg_patch.size > 0 else 0.0
-    subject_bg_disparity = float(abs(center_mean - bg_mean) / max(min(center_mean, bg_mean), 0.5))
-    
-    # Generate visual amplified heatmap
+
+    # Local texture gradient magnitude
+    gx = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+    gy = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+    grad = gx + gy
+
+    # 8x8 spatial tile grid (fine enough to localize face/person edits)
+    grid = 8
+    th, tw = max(16, H // grid), max(16, W // grid)
+    rows_n, cols_n = max(1, H // th), max(1, W // tw)
+    norm90_list, norm95_list = [], []
+
+    for r in range(rows_n):
+        for c in range(cols_n):
+            y0, y1 = r * th, (r + 1) * th
+            x0, x1 = c * tw, (c + 1) * tw
+            p_gray = gray[y0:y1, x0:x1]
+            if p_gray.size < 64:
+                continue
+            lum = float(np.mean(p_gray))
+            # Skip clipped black/white saturated tiles
+            if lum < 12.0 or lum > 244.0:
+                continue
+            t_grad = float(np.mean(grad[y0:y1, x0:x1]))
+            t_ela90 = float(np.mean(gray_diff[y0:y1, x0:x1]))
+            t_ela95 = float(np.mean(gray_diff95[y0:y1, x0:x1]))
+            denom = (t_grad ** 0.65) + 2.5
+            norm90_list.append(t_ela90 / denom)
+            norm95_list.append(t_ela95 / denom)
+
+    if len(norm90_list) >= 6:
+        a90 = np.array(norm90_list, dtype=np.float32)
+        med90 = float(np.median(a90))
+        mad90 = float(np.median(np.abs(a90 - med90)))
+        p92_90 = float(np.percentile(a90, 92))
+        tile_disparity_ratio = max(1.0, float(p92_90 / max(med90, 0.08)))
+        ela_z = float((np.max(a90) - med90) / max(1.4826 * mad90, 0.14 * med90, 0.05))
+
+        a95 = np.array(norm95_list, dtype=np.float32)
+        med95 = float(np.median(a95))
+        mad95 = float(np.median(np.abs(a95 - med95)))
+        ela95_z = float((np.max(a95) - med95) / max(1.4826 * mad95, 0.14 * med95, 0.04))
+    else:
+        tile_disparity_ratio = 1.0
+        ela_z = 0.0
+        ela95_z = 0.0
+
+    # Central subject vs perimeter background disparity (texture-normalized)
+    cy1, cy2 = int(H * 0.22), int(H * 0.78)
+    cx1, cx2 = int(W * 0.22), int(W * 0.78)
+    center_mask = np.zeros((H, W), dtype=bool)
+    center_mask[cy1:cy2, cx1:cx2] = True
+    valid_mask = (gray >= 12.0) & (gray <= 244.0)
+
+    c_idx = center_mask & valid_mask
+    b_idx = (~center_mask) & valid_mask
+    if np.sum(c_idx) > 100 and np.sum(b_idx) > 100:
+        c_norm = float(np.mean(gray_diff[c_idx])) / ((float(np.mean(grad[c_idx])) ** 0.65) + 2.5)
+        b_norm = float(np.mean(gray_diff[b_idx])) / ((float(np.mean(grad[b_idx])) ** 0.65) + 2.5)
+        subject_bg_disparity = float(abs(c_norm - b_norm) / max(min(c_norm, b_norm), 0.08))
+    else:
+        subject_bg_disparity = 0.0
+
+    # Visual amplified heatmap for extension UI / CLI --save-ela
     extrema = diff.getextrema()
     max_diff = max([ex[1] for ex in extrema]) if extrema else 1
     scale_factor = (255.0 / max_diff) if max_diff > 0 else 1.0
     scale_factor = min(scale_factor, float(scale))
-    
+
     enhancer = ImageEnhance.Brightness(diff)
     heatmap_img = enhancer.enhance(scale_factor)
-    
-    # Convert heatmap to base64 PNG data URL
+
     h_buf = io.BytesIO()
     heatmap_img.save(h_buf, format='PNG')
     h_b64 = f"data:image/png;base64,{base64.b64encode(h_buf.getvalue()).decode('ascii')}"
-    
+
     stats = {
         'mean_error': round(ela_mean, 3),
         'std_error': round(ela_std, 3),
         'max_error': round(ela_max, 1),
-        'tile_disparity_ratio': round(ela_disparity_ratio, 3),
-        'subject_bg_disparity': round(subject_bg_disparity, 3)
+        'tile_disparity_ratio': round(tile_disparity_ratio, 3),
+        'subject_bg_disparity': round(subject_bg_disparity, 3),
+        'ela_z': round(max(ela_z, ela95_z), 2)
     }
-    
+
     return stats, h_b64, gray_diff, heatmap_img
 
 
 def compute_fft_spectral(gray_img: np.ndarray):
     """
-    2D Fast Fourier Transform (FFT) high-frequency power & lattice analysis.
-    Identifies generative AI upsampling grid artifacts and unnatural spectral decay.
+    Hann-windowed 2D Fast Fourier Transform (FFT) spectral lattice & power analysis
+    on unresized native pixels to prevent bicubic resampling artifacts and edge
+    wrap-around DC streaks.
     """
     H, W = gray_img.shape
-    if H < 16 or W < 16:
-        return {'high_energy_ratio': 0.05, 'azimuthal_variance': 0.0, 'spectral_flatness': 0.0}
-        
-    fft = np.fft.fftshift(np.fft.fft2(gray_img))
+    if H < 32 or W < 32:
+        return {
+            'high_energy_ratio': 0.05,
+            'azimuthal_variance': 0.0,
+            'spectral_flatness': 0.5,
+            'peak_ratio': 1.0
+        }
+
+    # Native 512x512 central patch (never warped by non-uniform scaling)
+    ch, cw = min(H, 512), min(W, 512)
+    y0, x0 = (H - ch) // 2, (W - cw) // 2
+    patch = gray_img[y0:y0 + ch, x0:x0 + cw]
+
+    window = np.outer(np.hanning(ch), np.hanning(cw))
+    zm = (patch - np.mean(patch)) * window
+    fft = np.fft.fftshift(np.fft.fft2(zm))
     mag = np.abs(fft)
-    
-    center_y, center_x = H // 2, W // 2
-    r_core = min(H, W) // 8
-    r_outer = min(H, W) // 3
-    
-    y, x = np.ogrid[:H, :W]
-    dist_from_center = np.sqrt((x - center_x)**2 + (y - center_y)**2)
-    
-    low_mask = dist_from_center <= r_core
-    high_mask = (dist_from_center > r_outer) & (dist_from_center <= min(H, W) // 2)
-    
+
+    center_y, center_x = ch // 2, cw // 2
+    y, x = np.ogrid[:ch, :cw]
+    dist = np.sqrt((x - center_x) ** 2 + (y - center_y) ** 2)
+
+    low_mask = (dist > 3) & (dist <= min(ch, cw) // 10)
+    high_mask = (dist > min(ch, cw) // 6) & (dist <= min(ch, cw) // 2)
+    # Exclude narrow +-4px cardinal axes (natural horizontal/vertical edges in scenes)
+    axis_mask = (np.abs(x - center_x) > 4) & (np.abs(y - center_y) > 4)
+    clean_high = high_mask & axis_mask
+
     low_energy = float(np.mean(mag[low_mask])) if np.any(low_mask) else 1.0
-    high_energy = float(np.mean(mag[high_mask])) if np.any(high_mask) else 0.0
-    high_energy_ratio = float(high_energy / max(low_energy, 1.0))
-    
-    # Azimuthal angular symmetry (checks for unnatural grid spikes in GAN/Diffusion checkerboards)
-    num_sectors = 8
+    high_energy = float(np.mean(mag[clean_high])) if np.any(clean_high) else 0.0
+    high_energy_ratio = float(high_energy / max(low_energy, 1e-4))
+
     angles = np.arctan2(y - center_y, x - center_x)
     sector_energies = []
-    for s in range(num_sectors):
-        a1 = -np.pi + s * (2 * np.pi / num_sectors)
-        a2 = -np.pi + (s + 1) * (2 * np.pi / num_sectors)
-        sec_mask = high_mask & (angles >= a1) & (angles < a2)
+    for s in range(12):
+        a1 = -np.pi + s * (2 * np.pi / 12)
+        a2 = -np.pi + (s + 1) * (2 * np.pi / 12)
+        sec_mask = clean_high & (angles >= a1) & (angles < a2)
         if np.any(sec_mask):
             sector_energies.append(float(np.mean(mag[sec_mask])))
-            
+
     azimuthal_var = float(np.std(sector_energies) / max(np.mean(sector_energies), 1e-4)) if sector_energies else 0.0
-    
-    # Spectral flatness (Wiener entropy): geometric mean / arithmetic mean of power spectrum
-    flat_mag = mag[high_mask].flatten()
-    flat_mag = flat_mag[flat_mag > 0]
-    if len(flat_mag) > 100:
-        log_mean = np.mean(np.log(flat_mag + 1e-8))
-        geom_mean = np.exp(log_mean)
-        arith_mean = np.mean(flat_mag)
-        spectral_flatness = float(geom_mean / max(arith_mean, 1e-8))
+
+    hf_vals = mag[clean_high]
+    if hf_vals.size > 100:
+        p99 = float(np.percentile(hf_vals, 99.95))
+        p95 = float(np.percentile(hf_vals, 95.0))
+        peak_ratio = float(p99 / max(p95, 1e-4))
+        log_mean = np.mean(np.log(hf_vals + 1e-8))
+        spectral_flatness = float(np.exp(log_mean) / max(float(np.mean(hf_vals)), 1e-8))
     else:
-        spectral_flatness = 0.0
-        
+        peak_ratio = 1.0
+        spectral_flatness = 0.5
+
     return {
         'high_energy_ratio': round(high_energy_ratio, 5),
         'azimuthal_variance': round(azimuthal_var, 4),
-        'spectral_flatness': round(spectral_flatness, 4)
+        'spectral_flatness': round(spectral_flatness, 4),
+        'peak_ratio': round(peak_ratio, 2)
     }
 
 
 def compute_laplacian_gradients(gray_img: np.ndarray):
     """
-    Computes discrete 2D Laplacian operator gradients and regional edge blur disparity.
-    Detects edge feathering, inpainting boundaries, and splicing seams.
+    Computes discrete 2D Laplacian sharpness and edge-halo seam disparity.
+    Measures localized sharpening/ringing halo consistency around strong edges
+    rather than comparing center vs border sharpness, so authentic portraits with
+    natural optical bokeh (blurred background) are NOT misclassified as spliced.
     """
     H, W = gray_img.shape
-    if H < 10 or W < 10:
-        return {'overall_sharpness': 0.0, 'edge_disparity': 1.0}
-        
-    # Discrete 2D Laplacian kernel via array slicing
-    lap = (gray_img[1:-1, 2:] + gray_img[1:-1, :-2] +
-           gray_img[2:, 1:-1] + gray_img[:-2, 1:-1] - 4.0 * gray_img[1:-1, 1:-1])
-           
+    if H < 32 or W < 32:
+        return {'overall_sharpness': 0.0, 'edge_disparity': 1.0, 'edge_p95': 0.0}
+
+    lap = (
+        gray_img[1:-1, 2:] + gray_img[1:-1, :-2]
+        + gray_img[2:, 1:-1] + gray_img[:-2, 1:-1]
+        - 4.0 * gray_img[1:-1, 1:-1]
+    )
     overall_var = float(lap.var())
-    
-    # Boundary slice: compare foreground center edge variance vs perimeter edge variance
-    l_H, l_W = lap.shape
-    cy1, cy2 = int(l_H * 0.20), int(l_H * 0.80)
-    cx1, cx2 = int(l_W * 0.20), int(l_W * 0.80)
-    
-    center_lap = lap[cy1:cy2, cx1:cx2]
-    bg_mask = np.ones((l_H, l_W), dtype=bool)
-    bg_mask[cy1:cy2, cx1:cx2] = False
-    bg_lap = lap[bg_mask]
-    
-    c_var = float(center_lap.var()) if center_lap.size > 0 else 1.0
-    b_var = float(bg_lap.var()) if bg_lap.size > 0 else 1.0
-    
-    edge_disparity = float(max(c_var, b_var) / max(min(c_var, b_var), 0.5))
-    
+
+    gx = np.abs(gray_img[1:-1, 2:] - gray_img[1:-1, :-2]) * 0.5
+    gy = np.abs(gray_img[2:, 1:-1] - gray_img[:-2, 1:-1]) * 0.5
+    grad = gx + gy
+    edge_p95 = float(np.percentile(grad, 95))
+
+    grid = 6
+    bH, bW = lap.shape[0] // grid, lap.shape[1] // grid
+    halo_ratios = []
+    if bH >= 8 and bW >= 8:
+        for r in range(grid):
+            for c in range(grid):
+                slap = np.abs(lap[r * bH:(r + 1) * bH, c * bW:(c + 1) * bW])
+                sgrad = grad[r * bH:(r + 1) * bH, c * bW:(c + 1) * bW]
+                edges = sgrad > 14.0
+                if np.sum(edges) < 60:
+                    continue
+                halo_ratios.append(float(np.mean(slap[edges]) / max(float(np.mean(sgrad[edges])), 2.0)))
+
+    if len(halo_ratios) >= 4:
+        harr = np.array(halo_ratios, dtype=np.float32)
+        edge_disparity = max(1.0, float(np.percentile(harr, 90) / max(float(np.median(harr)), 0.15)))
+    else:
+        edge_disparity = 1.0
+
     return {
         'overall_sharpness': round(overall_var, 2),
-        'edge_disparity': round(edge_disparity, 3)
+        'edge_disparity': round(edge_disparity, 3),
+        'edge_p95': round(edge_p95, 2)
     }
 
 
-def compute_noise_residual(gray_img: np.ndarray):
+def compute_noise_residual(gray_img: np.ndarray, rgb_img: np.ndarray = None):
     """
-    Isolates sensor PRNU (Photo-Response Non-Uniformity) noise residual by high-pass filtering.
-    Checks if noise variance is homogeneous or fractured by localized AI edits.
+    Edge-masked Immerkær 3x3 PRNU sensor noise estimator.
+    Evaluates micro-noise exclusively in smooth, unclipped interior patches
+    (excluding sharp edges, hair, and textures) so high-clarity sharp photos
+    and low-clarity blurry photos remain consistent, while localized AI-smoothed
+    or spliced donor regions reveal noise voids/mismatches.
     """
     H, W = gray_img.shape
-    if H < 16 or W < 16:
-        return {'noise_std': 0.0, 'noise_disparity': 1.0}
-        
-    # 3x3 local mean filter approximation
-    local_mean = (gray_img[:-2, :-2] + gray_img[:-2, 1:-1] + gray_img[:-2, 2:] +
-                  gray_img[1:-1, :-2] + gray_img[1:-1, 1:-1] + gray_img[1:-1, 2:] +
-                  gray_img[2:, :-2] + gray_img[2:, 1:-1] + gray_img[2:, 2:]) / 9.0
-                  
-    residual = gray_img[1:-1, 1:-1] - local_mean
-    noise_std = float(np.std(residual))
-    
-    # Compare 4 quadrants noise variance
-    rH, rW = residual.shape
-    q1 = residual[:rH//2, :rW//2]
-    q2 = residual[:rH//2, rW//2:]
-    q3 = residual[rH//2:, :rW//2]
-    q4 = residual[rH//2:, rW//2:]
-    
-    stds = [float(np.std(q)) for q in [q1, q2, q3, q4] if q.size > 0]
-    min_s = max(min(stds) if stds else 1.0, 0.05)
-    max_s = max(stds) if stds else 1.0
-    noise_disparity = float(max_s / min_s)
-    
+    if H < 64 or W < 64:
+        return {
+            'noise_std': 0.0,
+            'noise_disparity': 1.0,
+            'noise_dev_z': 0.0,
+            'noise_void_ratio': 1.0,
+            'chroma_disparity': 1.0
+        }
+
+    imm = (
+        gray_img[:-2, :-2] - 2.0 * gray_img[:-2, 1:-1] + gray_img[:-2, 2:]
+        - 2.0 * gray_img[1:-1, :-2] + 4.0 * gray_img[1:-1, 1:-1] - 2.0 * gray_img[1:-1, 2:]
+        + gray_img[2:, :-2] - 2.0 * gray_img[2:, 1:-1] + gray_img[2:, 2:]
+    ) / 6.0
+
+    if rgb_img is not None and rgb_img.shape[:2] == (H, W):
+        rg = rgb_img[..., 0] - rgb_img[..., 1]
+        imm_c = (
+            rg[:-2, :-2] - 2.0 * rg[:-2, 1:-1] + rg[:-2, 2:]
+            - 2.0 * rg[1:-1, :-2] + 4.0 * rg[1:-1, 1:-1] - 2.0 * rg[1:-1, 2:]
+            + rg[2:, :-2] - 2.0 * rg[2:, 1:-1] + rg[2:, 2:]
+        ) / 6.0
+    else:
+        imm_c = imm
+
+    gx = np.abs(gray_img[1:-1, 2:] - gray_img[1:-1, :-2]) * 0.5
+    gy = np.abs(gray_img[2:, 1:-1] - gray_img[:-2, 1:-1]) * 0.5
+    grad = gx + gy
+    lum = gray_img[1:-1, 1:-1]
+
+    grid = 8
+    bH, bW = max(16, imm.shape[0] // grid), max(16, imm.shape[1] // grid)
+    r_n, c_n = max(1, imm.shape[0] // bH), max(1, imm.shape[1] // bW)
+    block_sigmas, block_csigmas = [], []
+
+    for r in range(r_n):
+        for c in range(c_n):
+            y0, y1 = r * bH, (r + 1) * bH
+            x0, x1 = c * bW, (c + 1) * bW
+            s_imm = imm[y0:y1, x0:x1]
+            s_imm_c = imm_c[y0:y1, x0:x1]
+            s_grad = grad[y0:y1, x0:x1]
+            s_lum = lum[y0:y1, x0:x1]
+
+            smooth = (s_lum > 15.0) & (s_lum < 240.0) & (s_grad <= 6.0)
+            if np.sum(smooth) < 60:
+                continue
+            vals = s_imm[smooth]
+            med = float(np.median(vals))
+            sigma = float(np.median(np.abs(vals - med))) * 1.4826
+
+            cvals = s_imm_c[smooth]
+            cmed = float(np.median(cvals))
+            csigma = float(np.median(np.abs(cvals - cmed))) * 1.4826
+
+            block_sigmas.append(sigma)
+            block_csigmas.append(csigma)
+
+    if len(block_sigmas) < 6:
+        return {
+            'noise_std': 0.0,
+            'noise_disparity': 1.0,
+            'noise_dev_z': 0.0,
+            'noise_void_ratio': 1.0,
+            'chroma_disparity': 1.0
+        }
+
+    arr = np.array(block_sigmas, dtype=np.float32)
+    med_s = float(np.median(arr))
+    mad_s = float(np.median(np.abs(arr - med_s))) * 1.4826
+
+    if med_s < 0.22:
+        return {
+            'noise_std': round(med_s, 3),
+            'noise_disparity': 1.0,
+            'noise_dev_z': 0.0,
+            'noise_void_ratio': 1.0,
+            'chroma_disparity': 1.0
+        }
+
+    p92 = float(np.percentile(arr, 92))
+    p08 = float(np.percentile(arr, 8))
+    noise_disparity = max(1.0, float(p92 / max(p08, 0.12)))
+    mad_floor = max(mad_s, 0.15 * med_s, 0.08)
+    noise_dev_z = float(np.max(np.abs(arr - med_s)) / mad_floor)
+
+    if med_s >= 0.42:
+        min_s = float(np.min(arr))
+        noise_void_ratio = max(1.0, float(med_s / max(min_s, 0.08)))
+    else:
+        noise_void_ratio = 1.0
+
+    carr = np.array(block_csigmas, dtype=np.float32)
+    cmed_s = float(np.median(carr))
+    if cmed_s >= 0.25:
+        chroma_disparity = max(1.0, float(np.percentile(carr, 92) / max(float(np.percentile(carr, 8)), 0.12)))
+    else:
+        chroma_disparity = 1.0
+
     return {
-        'noise_std': round(noise_std, 3),
-        'noise_disparity': round(noise_disparity, 3)
+        'noise_std': round(med_s, 3),
+        'noise_disparity': round(noise_disparity, 3),
+        'noise_dev_z': round(noise_dev_z, 2),
+        'noise_void_ratio': round(noise_void_ratio, 2),
+        'chroma_disparity': round(chroma_disparity, 3)
+    }
+
+
+def compute_bag_consistency(gray_img: np.ndarray):
+    """
+    8x8 JPEG Block Artifact Grid (BAG) Consistency.
+    Measures 8-pixel JPEG quantization grid alignment across spatial tiles to
+    corroborate localized splicing or AI inpainting within JPEG photos.
+    """
+    H, W = gray_img.shape
+    if H < 64 or W < 64:
+        return {'bag_strength': 0.0, 'bag_disparity': 0.0}
+
+    dx = np.clip(np.abs(np.diff(gray_img, axis=1)), 0.0, 6.0)
+    dy = np.clip(np.abs(np.diff(gray_img, axis=0)), 0.0, 6.0)
+
+    grid = 6
+    th, tw = (H // grid // 8) * 8, (W // grid // 8) * 8
+    if th < 24 or tw < 24:
+        return {'bag_strength': 0.0, 'bag_disparity': 0.0}
+
+    tile_bags = []
+    for r in range(grid):
+        for c in range(grid):
+            y0, y1 = r * th, (r + 1) * th
+            x0, x1 = c * tw, (c + 1) * tw
+            sub_dx = dx[y0:y1, x0:x1 - 1]
+            sub_dy = dy[y0:y1 - 1, x0:x1]
+            bx_cols = np.arange(7, sub_dx.shape[1], 8)
+            ix_cols = np.arange(3, sub_dx.shape[1], 8)
+            by_rows = np.arange(7, sub_dy.shape[0], 8)
+            iy_rows = np.arange(3, sub_dy.shape[0], 8)
+            if len(bx_cols) == 0 or len(ix_cols) == 0:
+                continue
+            bx_m = float(np.mean(sub_dx[:, bx_cols]))
+            ix_m = float(np.mean(sub_dx[:, ix_cols]))
+            by_m = float(np.mean(sub_dy[by_rows, :]))
+            iy_m = float(np.mean(sub_dy[iy_rows, :]))
+            if 0.5 * (ix_m + iy_m) < 0.35:
+                continue
+            rx = max(0.0, (bx_m - ix_m) / (ix_m + 0.5))
+            ry = max(0.0, (by_m - iy_m) / (iy_m + 0.5))
+            tile_bags.append(0.5 * (rx + ry))
+
+    if len(tile_bags) < 6:
+        return {'bag_strength': 0.0, 'bag_disparity': 0.0}
+
+    arr = np.array(tile_bags, dtype=np.float32)
+    med = float(np.median(arr))
+    if med < 0.22:
+        return {'bag_strength': round(med, 3), 'bag_disparity': 0.0}
+
+    p08 = float(np.percentile(arr, 8))
+    p92 = float(np.percentile(arr, 92))
+    abs_diff = max(max(0.0, med - p08), max(0.0, p92 - med))
+    if abs_diff < 0.20:
+        return {'bag_strength': round(med, 3), 'bag_disparity': 0.0}
+
+    return {
+        'bag_strength': round(med, 3),
+        'bag_disparity': round(float(abs_diff / max(med, 0.15)), 3)
     }
 
 
 def parse_metadata(image: Image.Image):
     """
-    Inspects EXIF and format metadata for camera hardware tags vs AI tool tags.
+    Inspects EXIF tags, PNG text chunks, and XMP/C2PA blocks for authentic
+    camera hardware vs photo editors and generative AI signatures.
     """
     flags = []
     software_tag = None
     has_camera_hardware = False
-    
+
+    ai_edit_cues = [
+        'photoshop', 'gimp', 'stable diffusion', 'midjourney', 'dall-e',
+        'flux', 'comfyui', 'c2pa', 'adobe firefly', 'generative fill',
+        'trainedalgorithmicmedia', 'compositewithtrainedalgorithmicmedia',
+        'picsart', 'faceapp', 'remini', 'snapseed', 'facetune',
+        'lightroom', 'canva', 'imagen', 'invokeai', 'automatic1111'
+    ]
+
     try:
         exif = image.getexif()
         if exif:
             for tag_id, value in exif.items():
-                tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
+                tag_name = ExifTags.TAGS.get(tag_id, str(tag_id)).lower()
                 val_str = str(value).lower()
-                
-                if tag_name.lower() in ['make', 'model', 'lensmodel']:
+
+                if tag_name in ['make', 'model', 'lensmodel', 'exposuretime', 'fnumber']:
                     has_camera_hardware = True
-                    
-                if tag_name.lower() in ['software', 'processingsoftware']:
-                    software_tag = str(value)
-                    ai_cues = ['photoshop', 'gimp', 'stable diffusion', 'midjourney', 'dall-e', 'flux', 'comfyui', 'c2pa']
-                    for cue in ai_cues:
+
+                if tag_name in ['software', 'processingsoftware', 'imagedescription', 'artist']:
+                    if tag_name in ['software', 'processingsoftware']:
+                        software_tag = str(value)
+                    for cue in ai_edit_cues:
                         if cue in val_str:
-                            flags.append(f"Editing software signature detected in EXIF: '{value}'")
+                            flags.append(f"Editing / AI software signature in EXIF ({tag_name}): '{str(value)[:80]}'")
+                            break
     except Exception:
         pass
-        
+
+    # Check PNG info chunks & embedded XMP / C2PA blocks
+    try:
+        info = getattr(image, 'info', {}) or {}
+        for k, v in info.items():
+            k_l = str(k).lower()
+            v_str = v.decode('utf-8', errors='ignore') if isinstance(v, (bytes, bytearray)) else str(v)
+            v_l = v_str.lower()
+            if k_l in ['parameters', 'prompt', 'workflow'] and len(v_l) > 8:
+                flags.append(f"Embedded AI generation prompt/workflow detected in image metadata ('{k}')")
+                continue
+            for cue in ai_edit_cues:
+                if cue in v_l:
+                    flags.append(f"Editing / AI provenance tag ('{cue}') detected in embedded metadata")
+                    break
+    except Exception:
+        pass
+
+    # Deduplicate flags preserving order
+    seen = set()
+    unique_flags = []
+    for f in flags:
+        if f not in seen:
+            seen.add(f)
+            unique_flags.append(f)
+
     return {
         'software': software_tag,
         'has_camera_hardware': has_camera_hardware,
-        'flags': flags
+        'flags': unique_flags[:3]
     }
 
 
 def analyze_image_forensics(image: Image.Image, filename: str = "image.png") -> dict:
     """
     Full multi-signal forensic inspection of a standalone image.
-    Supports both:
-      - CIFAKE detection: Global AI generation artifacts
-      - CASIA 2.0 detection: Localized splicing, inpainting, background modification
+    Returns graduated, physics-calibrated risk probabilities (never snapping
+    photos rigidly to 8% or 96% unless corroborated by multiple signals).
     """
-    # Standardize image size for balanced matrix analysis
     W_orig, H_orig = image.size
-    
-    # Compute ELA on the original resolution to capture authentic compression boundaries
-    ela_stats, ela_heatmap_b64, gray_diff, heatmap_img = compute_ela(image)
-    
-    # Grayscale image for FFT and Laplacian operations
-    small_gray = np.array(image.convert('L').resize((512, 512)), dtype=np.float32)
-    
-    # 1. Spectral 2D-FFT
-    fft_stats = compute_fft_spectral(small_gray)
-    
-    # 2. Laplacian edge gradient disparity
-    lap_stats = compute_laplacian_gradients(small_gray)
-    
-    # 3. Sensor PRNU noise consistency
-    noise_stats = compute_noise_residual(small_gray)
-    
-    # 4. EXIF metadata
+    _, native_rgb, native_gray = _get_native_arrays(image)
+
+    # 1. Texture-normalized Multi-Quality ELA (also produces heatmap)
+    ela_stats, ela_heatmap_b64, _, _ = compute_ela(image)
+
+    # 2. Native-resolution smooth-patch PRNU & chroma noise consistency
+    noise_stats = compute_noise_residual(native_gray, native_rgb)
+
+    # 3. Native-resolution 8x8 JPEG Block Artifact Grid (BAG) consistency
+    bag_stats = compute_bag_consistency(native_gray)
+
+    # 4. Native-resolution Hann-windowed 2D-FFT spectral lattice analysis
+    fft_stats = compute_fft_spectral(native_gray)
+
+    # 5. Bokeh-safe edge halo consistency
+    lap_stats = compute_laplacian_gradients(native_gray)
+
+    # 6. Deep EXIF / XMP / PNG metadata inspection
     meta_stats = parse_metadata(image)
-    
-    # ── COMPOSITE RISK & SCORING LOGIC ──
-    # Default baseline for neutral image
-    risk_score = 0.15
+
+    # ── CONTINUOUS CALIBRATED SUB-SCORES [0, 1] ──
+    s_ela_disp = _sigmoid((ela_stats['tile_disparity_ratio'] - 2.30) / 0.40)
+    s_ela_z = _sigmoid((ela_stats['ela_z'] - 3.6) / 0.90)
+    s_ela_subj = _sigmoid((ela_stats['subject_bg_disparity'] - 1.35) / 0.35) if ela_stats['mean_error'] > 0.7 else 0.05
+    s_ela = max(0.45 * s_ela_disp + 0.55 * s_ela_z, 0.92 * s_ela_subj)
+
+    s_noise_disp = _sigmoid((noise_stats['noise_disparity'] - 2.30) / 0.45)
+    s_noise_z = _sigmoid((noise_stats['noise_dev_z'] - 3.5) / 0.85)
+    s_noise_void = _sigmoid((noise_stats['noise_void_ratio'] - 2.40) / 0.50)
+    s_chroma = _sigmoid((noise_stats['chroma_disparity'] - 2.65) / 0.55)
+    s_noise_peak = max(s_noise_z, s_noise_void)
+    s_noise = max(s_noise_peak * 0.92 + 0.08 * s_noise_disp, 0.65 * s_noise_disp + 0.35 * s_chroma)
+
+    s_bag = _sigmoid((bag_stats['bag_disparity'] - 0.85) / 0.14) if bag_stats['bag_strength'] >= 0.30 else 0.05
+    s_seam = _sigmoid((lap_stats['edge_disparity'] - 2.40) / 0.40)
+    s_fft_peak = _sigmoid((fft_stats['peak_ratio'] - 9.2) / 2.0)
+
     indicators = []
-    detection_type = "Authentic Camera"
-    
-    # ELA Compression Disparity (CASIA 2.0 Inpainting & Background Tampering)
-    tile_disp = ela_stats['tile_disparity_ratio']
-    subj_disp = ela_stats['subject_bg_disparity']
-    
-    if tile_disp >= 3.0:
-        indicators.append(f"Severe regional ELA compression disparity ({tile_disp:.1f}x across tiles): Indicates spliced or inpainted background elements.")
-        risk_score += 0.35
-    elif tile_disp >= 2.1:
-        indicators.append(f"Moderate ELA compression disparity ({tile_disp:.1f}x): Disparate JPEG quantization between foreground and background.")
-        risk_score += 0.22
-        
-    if subj_disp >= 1.4 and ela_stats['mean_error'] > 3.0:
-        indicators.append(f"Subject vs Background compression error mismatch ({subj_disp:.2f}x): Background has distinct compression history from subject.")
-        risk_score += 0.25
-        
-    # 2D-FFT Spectral (CIFAKE Diffusion & Generative Lattice)
-    az_var = fft_stats['azimuthal_variance']
-    hf_ratio = fft_stats['high_energy_ratio']
-    spec_flat = fft_stats['spectral_flatness']
-    
-    if az_var > 0.45:
-        indicators.append(f"Generative lattice artifact detected in frequency domain (Azimuthal variance: {az_var:.3f}): Characteristic of AI diffusion/GAN upsampling layers.")
-        risk_score += 0.35
-    elif az_var > 0.32:
-        indicators.append(f"Mild high-frequency grid symmetry in Fourier spectrum (Variance: {az_var:.3f}).")
-        risk_score += 0.18
-        
-    if hf_ratio < 0.015 and lap_stats['overall_sharpness'] > 120:
-        indicators.append(f"High-frequency sensor deficit (FFT ratio: {hf_ratio:.4f}): Image appears sharp yet lacks natural optical sensor noise.")
-        risk_score += 0.20
-        
-    # Edge Boundary Sharpness Disparity (Splicing / Feathering)
-    edge_disp = lap_stats['edge_disparity']
-    if edge_disp > 3.5:
-        indicators.append(f"Abrupt edge gradient disparity ({edge_disp:.1f}x): Unnatural edge blending between subject and background.")
-        risk_score += 0.25
-    elif edge_disp > 2.4:
-        indicators.append(f"Edge boundary inconsistency ({edge_disp:.1f}x): Boundary sharpness mismatch.")
-        risk_score += 0.15
-        
-    # PRNU Sensor Noise Consistency
-    noise_disp = noise_stats['noise_disparity']
-    if noise_disp > 2.8:
-        indicators.append(f"Fractured sensor PRNU noise ({noise_disp:.1f}x quadrant variance): Background does not share camera sensor noise.")
-        risk_score += 0.22
-        
-    # Metadata Software Tags
+    if s_ela >= 0.55:
+        indicators.append(
+            f"Localized ELA compression disparity ({ela_stats['tile_disparity_ratio']:.2f}x, z={ela_stats['ela_z']:.1f}): "
+            f"Region shows distinct JPEG compression history consistent with splicing or editing."
+        )
+    if s_noise >= 0.55:
+        indicators.append(
+            f"Sensor PRNU noise inconsistency (disparity {noise_stats['noise_disparity']:.2f}x, "
+            f"void={noise_stats['noise_void_ratio']:.1f}x): Localized region lacks matching camera grain."
+        )
+    if s_bag >= 0.65:
+        indicators.append(
+            f"8x8 JPEG block artifact grid disruption (strength {bag_stats['bag_strength']:.2f}, "
+            f"disparity {bag_stats['bag_disparity']:.2f}): Edited area breaks native JPEG block alignment."
+        )
+    if s_fft_peak >= 0.60:
+        indicators.append(
+            f"Generative spectral lattice spike in 2D-FFT (peak ratio {fft_stats['peak_ratio']:.1f}x): "
+            f"Consistent with AI diffusion/GAN upsampling layers."
+        )
+    if s_seam >= 0.65:
+        indicators.append(
+            f"Edge halo disparity ({lap_stats['edge_disparity']:.2f}x): Unnatural localized sharpening or boundary seam."
+        )
     if meta_stats['flags']:
         indicators.extend(meta_stats['flags'])
-        risk_score += 0.20
-        
-    # Boost if multiple independent forensic indicators align
-    if len(indicators) >= 3:
-        risk_score = max(risk_score, 0.88)
-        detection_type = "High-Confidence Manipulated / Inpainted"
-    elif len(indicators) == 2:
-        risk_score = max(risk_score, 0.74)
-        detection_type = "Likely Tampered / AI Modified"
-    elif len(indicators) == 1:
-        risk_score = max(risk_score, 0.58)
-        detection_type = "Suspicious Manipulations Detected"
-    else:
-        # Authentic baseline: No forensic anomalies detected
-        if meta_stats['has_camera_hardware'] or (tile_disp < 1.8 and az_var < 0.25 and noise_disp < 2.0):
-            risk_score = min(risk_score, 0.08)
-            indicators.append("Uniform CMOS optical sensor noise and consistent JPEG compression verified across all image regions.")
-        else:
-            risk_score = min(risk_score, 0.16)
-            indicators.append("No tampering or generative anomalies found. Consistent compression profile.")
-        detection_type = "Authentic Camera Shot"
-        
-    # Optional: Calibrated ML Inference (CASIA 2.0 + CIFAKE)
-    clf, scaler = _load_ml_model()
-    ml_proba = None
-    if clf is not None and scaler is not None:
-        try:
-            feat_vec = np.array([
-                ela_stats['mean_error'], ela_stats['std_error'], ela_stats['max_error'],
-                ela_stats['tile_disparity_ratio'], ela_stats['subject_bg_disparity'],
-                fft_stats['high_energy_ratio'], fft_stats['azimuthal_variance'], fft_stats['spectral_flatness'],
-                lap_stats['overall_sharpness'], lap_stats['edge_disparity'], noise_stats['noise_disparity']
-            ], dtype=np.float64)
-            feat_s = scaler.transform([feat_vec])
-            ml_proba = float(clf.predict_proba(feat_s)[0, 1])
-            # If ML has high certainty or indicators fired, blend them
-            if indicators and not ("Uniform CMOS" in indicators[0] or "No tampering" in indicators[0]):
-                risk_score = max(risk_score, ml_proba)
-            elif not indicators or ("Uniform CMOS" in indicators[0] or "No tampering" in indicators[0]):
-                risk_score = min(risk_score, ml_proba if ml_proba < 0.20 else risk_score)
-        except Exception:
-            pass
 
-    risk_score = float(np.clip(risk_score, 0.05, 0.96))
+    # ── GRADUATED CONTINUOUS RISK FUSION ──
+    base = (
+        0.35 * s_ela
+        + 0.35 * s_noise
+        + 0.12 * s_fft_peak
+        + 0.10 * s_bag
+        + 0.08 * s_seam
+    )
+
+    primary_hits = sum(1 for s in [s_ela, s_noise, s_fft_peak, s_seam] if s >= 0.55)
+    meta_hit = 1 if meta_stats['flags'] else 0
+    total_hits = primary_hits + (1 if s_bag >= 0.65 else 0) + meta_hit
+
+    if meta_hit and primary_hits >= 1:
+        risk_score = max(base, 0.76 + 0.18 * max(s_ela, s_noise, s_fft_peak))
+    elif total_hits >= 3 and primary_hits >= 2:
+        risk_score = max(base, 0.78 + 0.15 * min(1.0, (max(s_ela, s_noise, s_fft_peak) - 0.55) / 0.45))
+    elif total_hits >= 2 and primary_hits >= 1:
+        top2 = sorted([s_ela, s_noise, s_fft_peak, s_bag, s_seam], reverse=True)[:2]
+        risk_score = max(base, 0.60 + 0.24 * ((sum(top2) / 2.0 - 0.55) / 0.45))
+    elif meta_hit:
+        risk_score = max(base, 0.64)
+    elif primary_hits == 1:
+        top1_phys = max(s_ela, s_noise)
+        if top1_phys >= 0.85:
+            risk_score = max(base, 0.56 + 0.24 * ((top1_phys - 0.85) / 0.15))
+        elif s_fft_peak >= 0.70:
+            risk_score = max(base, 0.54 + 0.26 * ((s_fft_peak - 0.70) / 0.30))
+        else:
+            risk_score = max(base, 0.28 + 0.16 * ((max(s_ela, s_noise, s_fft_peak, s_seam) - 0.55) / 0.30))
+    else:
+        risk_score = base
+
+    # Authentic camera hardware EXIF without editing tags softens borderline noise slightly
+    if meta_stats['has_camera_hardware'] and not meta_stats['flags'] and total_hits <= 1:
+        risk_score *= 0.85
+
+    risk_score = float(np.clip(risk_score, 0.04, 0.96))
     is_tampered = risk_score >= 0.50
-    
+
+    if risk_score >= 0.75:
+        detection_type = "High-Confidence Manipulated / Inpainted"
+    elif risk_score >= 0.50:
+        detection_type = "Likely Tampered / AI Modified"
+    elif risk_score >= 0.30:
+        detection_type = "Authentic Image (Mild Compression / Focus Variation)"
+    else:
+        detection_type = "Authentic Camera Shot"
+
+    if not indicators:
+        if meta_stats['has_camera_hardware']:
+            indicators.append("Consistent camera optical noise, JPEG structure, and hardware EXIF verified.")
+        else:
+            indicators.append("Consistent compression profile and uniform micro-noise floor verified across image regions.")
+
     return {
         'filename': filename,
         'dimensions': f"{W_orig}x{H_orig}",
@@ -440,12 +691,13 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png") -> 
         'verdict': "TAMPERED / AI-GENERATED" if is_tampered else "AUTHENTIC IMAGE",
         'detection_type': detection_type,
         'indicators': indicators,
-        'ml_probability': round(ml_proba, 3) if ml_proba is not None else None,
+        'ml_probability': None,
         'metrics': {
             'ela': ela_stats,
             'fft': fft_stats,
             'laplacian': lap_stats,
-            'noise': noise_stats
+            'noise': noise_stats,
+            'bag': bag_stats
         },
         'heatmap_b64': ela_heatmap_b64
     }
