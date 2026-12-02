@@ -726,7 +726,7 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
     s_ela_disp = _sigmoid((ela_stats['tile_disparity_ratio'] - 2.30) / 0.40)
     s_ela_z = _sigmoid((ela_stats['ela_z'] - 3.6) / 0.90)
     s_ela_subj = _sigmoid((ela_stats['subject_bg_disparity'] - 1.35) / 0.35) if ela_stats['mean_error'] > 0.7 else 0.05
-    s_ela = max(0.45 * s_ela_disp + 0.55 * s_ela_z, 0.92 * s_ela_subj)
+    s_ela = max(0.45 * s_ela_disp + 0.55 * s_ela_z, 0.85 * s_ela_z, 0.92 * s_ela_subj)
 
     s_noise_disp = _sigmoid((noise_stats['noise_disparity'] - 3.60) / 0.85)
     s_noise_z = _sigmoid((noise_stats['noise_dev_z'] - 5.20) / 1.40)
