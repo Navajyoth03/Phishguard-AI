@@ -746,7 +746,12 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
             f"Localized ELA compression disparity ({ela_stats['tile_disparity_ratio']:.2f}x, z={ela_stats['ela_z']:.1f}): "
             f"Region shows distinct JPEG compression history consistent with splicing or editing."
         )
-    if s_chroma_luma >= 0.60:
+    if s_chroma_luma >= 0.40 and noise_stats.get('noise_void_ratio', 1.0) >= 2.0:
+        indicators.append(
+            f"Chroma-to-luma micro-noise decoupling (z={noise_stats.get('chroma_luma_z', 0.0):.1f}): "
+            f"Color noise diverges from camera sensor luminance floor."
+        )
+    elif s_chroma_luma >= 0.60:
         indicators.append(
             f"Chroma-to-luma micro-noise decoupling (z={noise_stats.get('chroma_luma_z', 0.0):.1f}): "
             f"Color noise differs from camera sensor luminance floor."
@@ -789,8 +794,19 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
         indicators.extend(meta_stats['soft_notes'])
 
     meta_hit = 1 if meta_stats['flags'] else 0
+    clz_val = noise_stats.get('chroma_luma_z', 0.0)
+    # Composite chroma-void signature (flattened Photoshop/poster edits that lose ELA but mismatch chroma + grain void)
+    composite_chroma_void = (
+        min(H_orig, W_orig) >= 320
+        and noise_stats['noise_std'] >= 0.50
+        and clz_val >= 3.80
+        and noise_stats['noise_dev_z'] >= 5.50
+        and noise_stats['noise_void_ratio'] >= 2.00
+    )
     # Independent tampering signals (chroma decoupling requires native non-thumbnail resolution & sensor floor or ELA)
-    chroma_confirmed = (s_chroma_luma >= 0.60 and (s_ela >= 0.35 or (min(H_orig, W_orig) >= 360 and noise_stats['noise_std'] >= 0.45 and noise_stats.get('chroma_luma_z', 0.0) >= 10.0)))
+    chroma_confirmed = composite_chroma_void or (
+        s_chroma_luma >= 0.60 and (s_ela >= 0.35 or (min(H_orig, W_orig) >= 360 and noise_stats['noise_std'] >= 0.45 and clz_val >= 10.0))
+    )
     phys_hits = sum([
         1 if s_ela >= 0.55 else 0,
         1 if (s_noise >= 0.65 and s_ela >= 0.35) or chroma_confirmed else 0,
@@ -809,13 +825,16 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
         # Strong corroborated splice: JPEG ELA mismatch + physical/metadata match
         top2 = sorted([s_ela, s_noise, s_chroma_luma, s_bag], reverse=True)[:2]
         risk_score = max(base, 0.64 + 0.22 * ((sum(top2) / 2.0 - 0.55) / 0.45))
+    elif composite_chroma_void:
+        # Flattened composite / collage edit: strong PRNU noise void + chroma-luma decoupling
+        risk_score = max(base, 0.62 + 0.20 * min(1.0, (clz_val - 3.80) / 4.0))
     elif s_ela >= 0.85:
         # Extreme isolated double-JPEG compression splice
         risk_score = max(base, 0.58 + 0.22 * ((s_ela - 0.85) / 0.15))
     elif s_fft_peak >= 0.70:
         # Clear 2D-FFT periodic generative upsampling lattice
         risk_score = max(base, 0.56 + 0.24 * ((s_fft_peak - 0.70) / 0.30))
-    elif s_chroma_luma >= 0.85 and (s_ela >= 0.40 or (min(H_orig, W_orig) >= 360 and noise_stats['noise_std'] >= 0.45 and noise_stats.get('chroma_luma_z', 0.0) >= 12.0)):
+    elif s_chroma_luma >= 0.85 and (s_ela >= 0.40 or (min(H_orig, W_orig) >= 360 and noise_stats['noise_std'] >= 0.45 and clz_val >= 12.0)):
         risk_score = max(base, 0.58 + 0.20 * ((s_chroma_luma - 0.85) / 0.15))
     else:
         # Single luminance/thumbnail variation without ELA/FFT/Meta confirmation stays <= 36% (Authentic)
@@ -823,6 +842,38 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
 
     if meta_stats['has_camera_hardware'] and not meta_hit and total_hits <= 1:
         risk_score *= 0.85
+
+    # Optional Gemini Vision Semantic Inspection (active when GEMINI_API_KEY env var is configured)
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if api_key:
+        try:
+            import json as _json
+            import google.generativeai as _genai
+            _genai.configure(api_key=api_key)
+            _vis_img = image.convert('RGB')
+            _vis_img.thumbnail((640, 640), Image.Resampling.BILINEAR)
+            _model = _genai.GenerativeModel('gemini-2.0-flash')
+            _prompt = (
+                "Analyze this image strictly as a digital forensics expert. "
+                "Is it a raw/authentic single-shot photograph, OR is it AI-generated, "
+                "deepfaked, photoshopped, or a multi-photo graphic collage poster? "
+                'Reply ONLY with JSON: {"is_edited_or_ai": true/false, "confidence": 0.0-1.0, "reason": "short sentence"}'
+            )
+            _resp = _model.generate_content([_prompt, _vis_img])
+            _raw = (_resp.text or "").strip()
+            _s = _raw.find('{')
+            _e = _raw.rfind('}')
+            if _s != -1 and _e > _s:
+                _gj = _json.loads(_raw[_s:_e + 1])
+                _g_conf = float(_gj.get('confidence', 0.0))
+                if _gj.get('is_edited_or_ai') and _g_conf >= 0.70:
+                    risk_score = max(risk_score, min(0.95, 0.60 + 0.35 * _g_conf))
+                    if _gj.get('reason'):
+                        indicators.insert(0, f"Visual AI Forensics: {_gj['reason'][:140]}")
+                elif _gj.get('is_edited_or_ai') is False and _g_conf >= 0.80 and total_hits == 0:
+                    risk_score = min(risk_score, 0.18)
+        except Exception:
+            pass
 
     risk_score = float(np.clip(risk_score, 0.04, 0.96))
     is_tampered = risk_score >= 0.50
