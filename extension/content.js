@@ -6,20 +6,22 @@
   let monitorInterval = null;
   let isCapturingAudio = false;
 
-  function captureAudioSnippet(videoEl) {
+  function captureAudioSnippet(mediaEl) {
     if (
-      !videoEl || isCapturingAudio || videoEl.paused || videoEl.ended ||
-      videoEl.muted || videoEl.volume === 0 || videoEl.readyState < 2
+      !mediaEl || isCapturingAudio || mediaEl.paused || mediaEl.ended ||
+      mediaEl.muted || mediaEl.volume === 0 || mediaEl.readyState < 2
     ) {
       return;
     }
-    const rect = videoEl.getBoundingClientRect();
-    if (rect.width < 120 || rect.height < 90) return;
+    if (mediaEl.tagName === 'VIDEO') {
+      const rect = mediaEl.getBoundingClientRect();
+      if (rect.width < 120 || rect.height < 90) return;
+    }
 
     const captureUrl = window.location.href;
     try {
-      if (typeof videoEl.captureStream !== 'function') return;
-      const stream = videoEl.captureStream();
+      if (typeof mediaEl.captureStream !== 'function') return;
+      const stream = mediaEl.captureStream();
       const audioTracks = stream.getAudioTracks();
       if (!audioTracks || audioTracks.length === 0) return;
 
@@ -36,8 +38,8 @@
         isCapturingAudio = false;
         if (chunks.length === 0) return;
         if (
-          !videoEl || videoEl.paused || videoEl.ended ||
-          videoEl.muted || window.location.href !== captureUrl
+          !mediaEl || mediaEl.paused || mediaEl.ended ||
+          mediaEl.muted || window.location.href !== captureUrl
         ) {
           return;
         }
@@ -99,21 +101,21 @@
     }
   }
 
-  function startMonitoring(videoEl) {
-    if (!videoEl || (videoEl.closest && videoEl.closest('ytd-video-preview, #video-preview-container'))) return;
-    activeVideoEl = videoEl;
+  function startMonitoring(mediaEl) {
+    if (!mediaEl || (mediaEl.closest && mediaEl.closest('ytd-video-preview, #video-preview-container'))) return;
+    activeVideoEl = mediaEl;
     if (monitorInterval) clearInterval(monitorInterval);
 
     // Initial checks ~1.2s after play starts (past black screen/spinner)
     setTimeout(() => {
-      sendVideoCrop(videoEl);
-      captureAudioSnippet(videoEl);
+      if (mediaEl.tagName === 'VIDEO') sendVideoCrop(mediaEl);
+      captureAudioSnippet(mediaEl);
     }, 1200);
 
     // Continuous checking: checks video frames and live audio throughout playback every 5 seconds
     monitorInterval = setInterval(() => {
       if (activeVideoEl && !activeVideoEl.paused && !activeVideoEl.ended) {
-        sendVideoCrop(activeVideoEl);
+        if (activeVideoEl.tagName === 'VIDEO') sendVideoCrop(activeVideoEl);
         captureAudioSnippet(activeVideoEl);
       } else if (!activeVideoEl || activeVideoEl.paused || activeVideoEl.ended) {
         clearInterval(monitorInterval);
@@ -124,13 +126,13 @@
 
   // Use capture phase on document to catch 'play' and 'playing' events
   document.addEventListener('play', (e) => {
-    if (e.target && e.target.tagName === 'VIDEO') {
+    if (e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
       startMonitoring(e.target);
     }
   }, true);
 
   document.addEventListener('playing', (e) => {
-    if (e.target && e.target.tagName === 'VIDEO') {
+    if (e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
       startMonitoring(e.target);
     }
   }, true);

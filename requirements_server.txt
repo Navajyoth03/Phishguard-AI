@@ -8,3 +8,4 @@ pandas>=2.1.1
 gunicorn>=21.2.0
 google-generativeai>=0.4.0
 pillow>=10.0.0
+imageio-ffmpeg>=0.5.1

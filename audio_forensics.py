@@ -19,6 +19,7 @@ Forensic Signals:
 import os
 import sys
 import io
+import shutil
 import subprocess
 import numpy as np
 import scipy.signal
@@ -33,6 +34,39 @@ if sys.platform == 'win32':
         pass
 
 
+def _resolve_ffmpeg_bin():
+    """Returns system ffmpeg or bundled imageio-ffmpeg binary so WebM/MP3 decode on Render too."""
+    ff = shutil.which('ffmpeg')
+    if ff:
+        return ff
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _decode_via_ffmpeg(input_source, audio_bytes: bytes = None, target_sr: int = 16000, timeout_sec: int = 12):
+    ffmpeg_bin = _resolve_ffmpeg_bin()
+    if not ffmpeg_bin:
+        return None
+    cmd = [
+        ffmpeg_bin, '-v', 'quiet', '-i', input_source,
+        '-ar', str(target_sr), '-ac', '1',
+        '-f', 'f32le', 'pipe:1'
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if audio_bytes is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL
+    )
+    raw_data, _ = proc.communicate(input=audio_bytes, timeout=timeout_sec)
+    if proc.returncode == 0 and len(raw_data) > 0:
+        return np.frombuffer(raw_data, dtype=np.float32)
+    return None
+
+
 def load_audio_from_path(file_path: str, target_sr: int = 16000):
     """
     Loads any audio file (mp3, wav, m4a, ogg, flac) using FFmpeg pipe or wavefile.
@@ -42,19 +76,11 @@ def load_audio_from_path(file_path: str, target_sr: int = 16000):
     if not os.path.exists(clean_path):
         raise FileNotFoundError(f"Audio file not found: '{clean_path}'")
 
-    # 1. Try FFmpeg for universal format support (mp3, m4a, webm, wav)
+    # 1. Try FFmpeg (system or imageio-ffmpeg) for universal format support (mp3, m4a, webm, wav)
     try:
-        cmd = [
-            'ffmpeg', '-v', 'quiet', '-i', clean_path,
-            '-ar', str(target_sr), '-ac', '1',
-            '-f', 'f32le', 'pipe:1'
-        ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        raw_data, _ = proc.communicate(timeout=15)
-        if proc.returncode == 0 and len(raw_data) > 0:
-            samples = np.frombuffer(raw_data, dtype=np.float32)
-            if len(samples) > target_sr * 0.5:
-                return samples, target_sr
+        samples = _decode_via_ffmpeg(clean_path, target_sr=target_sr, timeout_sec=15)
+        if samples is not None and len(samples) > target_sr * 0.5:
+            return samples, target_sr
     except Exception:
         pass
 
@@ -86,17 +112,10 @@ def load_audio_from_path(file_path: str, target_sr: int = 16000):
 
 def load_audio_from_bytes(audio_bytes: bytes, target_sr: int = 16000):
     """Loads audio from raw byte buffer (e.g. uploaded via API or base64 from browser)."""
-    # Try FFmpeg pipe
+    # Try FFmpeg (system or bundled imageio-ffmpeg)
     try:
-        cmd = [
-            'ffmpeg', '-v', 'quiet', '-i', 'pipe:0',
-            '-ar', str(target_sr), '-ac', '1',
-            '-f', 'f32le', 'pipe:1'
-        ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        raw_data, _ = proc.communicate(input=audio_bytes, timeout=10)
-        if proc.returncode == 0 and len(raw_data) > 0:
-            samples = np.frombuffer(raw_data, dtype=np.float32)
+        samples = _decode_via_ffmpeg('pipe:0', audio_bytes=audio_bytes, target_sr=target_sr, timeout_sec=10)
+        if samples is not None and len(samples) > 0:
             return samples, target_sr
     except Exception:
         pass
@@ -112,56 +131,124 @@ def load_audio_from_bytes(audio_bytes: bytes, target_sr: int = 16000):
         samples = data.astype(np.float32)
         m = np.max(np.abs(samples)) if samples.size > 0 else 1.0
         if m > 1.0: samples /= m
+    if sr != target_sr and len(samples) > 0:
+        num_target = int(len(samples) * float(target_sr) / sr)
+        samples = scipy.signal.resample(samples, num_target).astype(np.float32)
+        sr = target_sr
     return samples, sr
+
+
+def _extract_glottal_cycles(samples: np.ndarray, sr: int = 16000):
+    """
+    Extracts cycle-to-cycle glottal periods (T_k) and peak amplitudes (A_k)
+    across active voiced frames using low-pass filtered waveform tracking +
+    3-point parabolic peak interpolation.
+    """
+    frame_len = int(sr * 0.045)
+    hop_len = int(sr * 0.025)
+    if len(samples) < frame_len * 2:
+        return np.array([]), np.array([]), np.array([]), 0.0
+
+    # Gentle zero-phase low-pass (<900Hz) for clean glottal timing; <3200Hz keeps vocal-fold amplitude shimmer intact
+    sos = scipy.signal.butter(3, min(900.0, 0.42 * sr) / (0.5 * sr), btype='low', output='sos')
+    lp = scipy.signal.sosfiltfilt(sos, samples.astype(np.float64))
+    sos_amp = scipy.signal.butter(3, min(3200.0, 0.45 * sr) / (0.5 * sr), btype='low', output='sos')
+    lp_amp = scipy.signal.sosfiltfilt(sos_amp, samples.astype(np.float64))
+
+    min_lag = int(sr / 400.0)
+    max_lag = int(sr / 70.0)
+    frame_f0s = []
+    cycle_periods = []
+    cycle_amps = []
+    active_voiced = 0
+    total_hops = max(len(range(0, len(samples) - frame_len, hop_len)), 1)
+
+    for i in range(0, len(samples) - frame_len, hop_len):
+        frame = samples[i:i + frame_len]
+        f_zm = frame - np.mean(frame)
+        if float(np.mean(f_zm ** 2)) < 0.0002:
+            continue
+
+        corr = np.correlate(f_zm, f_zm, mode='full')[len(f_zm) - 1:]
+        if len(corr) <= max_lag + 1 or corr[0] <= 1e-8:
+            continue
+        win = corr[min_lag:max_lag]
+        if len(win) == 0 or float(np.max(win)) <= 0.35 * float(corr[0]):
+            continue
+
+        active_voiced += 1
+        peak_lag = min_lag + int(np.argmax(win))
+        y1, y2, y3 = float(corr[peak_lag - 1]), float(corr[peak_lag]), float(corr[peak_lag + 1])
+        denom = y1 - 2.0 * y2 + y3
+        delta = float(np.clip(0.5 * (y1 - y3) / denom, -0.5, 0.5)) if abs(denom) > 1e-8 else 0.0
+        true_lag = peak_lag + delta
+        if true_lag <= 0:
+            continue
+        frame_f0s.append(float(sr) / true_lag)
+
+        # Track consecutive glottal peaks inside this voiced frame
+        seg = lp[i:i + frame_len]
+        seg_a = lp_amp[i:i + frame_len]
+        T0 = true_lag
+        search_r = max(2, int(round(0.28 * T0)))
+        first_search_end = min(len(seg) - 2, max(3, int(round(1.25 * T0))))
+        if first_search_end <= 2:
+            continue
+        p0 = 1 + int(np.argmax(seg[1:first_search_end]))
+        peaks_t, peaks_a = [], []
+
+        pos = p0
+        while pos < len(seg) - 2:
+            lo = max(1, pos - search_r)
+            hi = min(len(seg) - 1, pos + search_r + 1)
+            if hi <= lo:
+                break
+            pk = lo + int(np.argmax(seg[lo:hi]))
+            py1, py2, py3 = float(seg[pk - 1]), float(seg[pk]), float(seg[pk + 1])
+            pden = py1 - 2.0 * py2 + py3
+            pdel = float(np.clip(0.5 * (py1 - py3) / pden, -0.5, 0.5)) if abs(pden) > 1e-9 else 0.0
+            t_exact = pk + pdel
+            a_win = seg_a[max(0, pk - 2):min(len(seg_a), pk + 3)]
+            a_exact = float(np.max(np.abs(a_win))) if len(a_win) > 0 else float(abs(py2))
+            if a_exact > 0.01:
+                peaks_t.append(t_exact)
+                peaks_a.append(a_exact)
+            pos = int(round(t_exact + T0))
+
+        for k in range(1, len(peaks_t)):
+            dt = peaks_t[k] - peaks_t[k - 1]
+            if 0.72 * T0 <= dt <= 1.28 * T0:
+                cycle_periods.append(dt)
+        for k in range(1, len(peaks_a) - 1):
+            if abs(peaks_t[k] - peaks_t[k - 1]) <= 1.28 * T0 and abs(peaks_t[k + 1] - peaks_t[k]) <= 1.28 * T0:
+                cycle_amps.append((peaks_a[k - 1], peaks_a[k], peaks_a[k + 1]))
+
+    voiced_ratio = float(active_voiced / total_hops)
+    return np.array(frame_f0s), np.array(cycle_periods), np.array(cycle_amps), voiced_ratio
 
 
 def compute_pitch_and_jitter(samples: np.ndarray, sr: int = 16000, frame_len_ms: int = 40):
     """
-    Computes pitch trajectory (F0) using autocorrelation, and measures:
-      - Pitch mean & standard deviation
-      - Jitter (period-to-period relative pitch fluctuation)
-    Human vocal cords have natural micro-jitter (0.5% - 1.4%).
-    Synthetic voices either have flat artificial jitter (< 0.25%) or erratic vocoder spikes (> 2.8%).
+    Computes pitch trajectory (F0) and true cycle-to-cycle glottal Jitter (%).
     """
-    frame_len = int(sr * frame_len_ms / 1000.0)
-    hop_len = frame_len // 2
-    
-    if len(samples) < frame_len * 2:
-        return {'mean_f0': 150.0, 'std_f0': 20.0, 'jitter_pct': 0.8, 'voiced_ratio': 0.5}
-
-    pitches = []
-    min_lag = int(sr / 400.0) # max pitch 400 Hz
-    max_lag = int(sr / 70.0)  # min pitch 70 Hz
-
-    for i in range(0, len(samples) - frame_len, hop_len):
-        frame = samples[i:i + frame_len]
-        energy = float(np.sum(frame ** 2))
-        if energy < 0.001:
-            continue
-        # Autocorrelation
-        corr = np.correlate(frame, frame, mode='full')
-        corr = corr[len(frame) - 1:]
-        
-        # Search peak within valid lag window
-        if len(corr) > max_lag:
-            search_window = corr[min_lag:max_lag]
-            if len(search_window) > 0 and np.max(search_window) > 0.3 * corr[0]:
-                peak_lag = min_lag + int(np.argmax(search_window))
-                if peak_lag > 0:
-                    f0 = float(sr) / peak_lag
-                    pitches.append(f0)
-
-    if len(pitches) < 4:
+    frame_f0s, cycle_periods, _, voiced_ratio = _extract_glottal_cycles(samples, sr=sr)
+    if len(frame_f0s) < 5:
         return {'mean_f0': 140.0, 'std_f0': 10.0, 'jitter_pct': 0.5, 'voiced_ratio': 0.0}
 
-    pitches = np.array(pitches)
-    mean_f0 = float(np.mean(pitches))
-    std_f0 = float(np.std(pitches))
+    mean_f0 = float(np.mean(frame_f0s))
+    std_f0 = float(np.std(frame_f0s))
 
-    # Jitter relative: mean(|f0[i] - f0[i-1]|) / mean(f0)
-    diffs = np.abs(np.diff(pitches))
-    jitter_pct = float((np.mean(diffs) / max(mean_f0, 1.0)) * 100.0)
-    voiced_ratio = float(len(pitches) / max((len(samples) // hop_len), 1.0))
+    if len(cycle_periods) >= 6:
+        # Cycle-to-cycle relative period perturbation
+        diffs = np.abs(np.diff(cycle_periods))
+        valid = diffs / np.maximum(cycle_periods[:-1], 1.0) < 0.15
+        if np.any(valid):
+            jitter_pct = float(np.mean(diffs[valid] / np.maximum(cycle_periods[:-1][valid], 1.0)) * 100.0)
+        else:
+            jitter_pct = float(np.mean(diffs) / max(float(np.mean(cycle_periods)), 1.0) * 100.0)
+    else:
+        diffs = np.abs(np.diff(frame_f0s))
+        jitter_pct = float((np.mean(diffs) / max(mean_f0, 1.0)) * 100.0)
 
     return {
         'mean_f0': round(mean_f0, 1),
@@ -173,29 +260,36 @@ def compute_pitch_and_jitter(samples: np.ndarray, sr: int = 16000, frame_len_ms:
 
 def compute_shimmer_and_energy(samples: np.ndarray, sr: int = 16000, frame_len_ms: int = 40):
     """
-    Computes Shimmer (period-to-period amplitude fluctuation) and RMS energy dynamics.
-    AI voice models often exhibit robotic amplitude uniformity across syllables.
+    Computes true cycle-to-cycle amplitude Shimmer (%) across adjacent glottal pulses
+    plus overall RMS dynamic range (dB).
     """
     frame_len = int(sr * frame_len_ms / 1000.0)
     hop_len = frame_len // 2
-    
-    amplitudes = []
-    for i in range(0, len(samples) - frame_len, hop_len):
-        frame = samples[i:i + frame_len]
-        amp = float(np.max(np.abs(frame)))
-        if amp > 0.02:
-            amplitudes.append(amp)
 
-    if len(amplitudes) < 4:
+    rms_vals = []
+    for i in range(0, len(samples) - frame_len, hop_len):
+        r = float(np.sqrt(np.mean(samples[i:i + frame_len] ** 2)))
+        if r > 0.012:
+            rms_vals.append(r)
+
+    if len(rms_vals) < 4:
         return {'shimmer_pct': 3.0, 'dynamic_range_db': 25.0}
 
-    amps = np.array(amplitudes)
-    amp_diffs = np.abs(np.diff(amps))
-    shimmer_pct = float((np.mean(amp_diffs) / max(np.mean(amps), 1e-4)) * 100.0)
-
+    amps = np.array(rms_vals, dtype=np.float64)
     p95 = np.percentile(amps, 95)
     p05 = max(np.percentile(amps, 5), 1e-4)
     dynamic_range_db = float(20.0 * np.log10(p95 / p05))
+
+    _, _, cycle_triples, _ = _extract_glottal_cycles(samples, sr=sr)
+    if len(cycle_triples) >= 6:
+        a_prev = cycle_triples[:, 0]
+        a_cur = cycle_triples[:, 1]
+        a_next = cycle_triples[:, 2]
+        trend = 0.5 * (a_prev + a_next)
+        shimmer_pct = float(np.mean(np.abs(a_cur - trend) / np.maximum(a_cur, 1e-4)) * 100.0)
+    else:
+        apq = [abs(amps[k] - 0.5 * (amps[k - 1] + amps[k + 1])) / max(amps[k], 1e-4) * 100.0 for k in range(1, len(amps) - 1)]
+        shimmer_pct = float(np.mean(apq)) if apq else 3.0
 
     return {
         'shimmer_pct': round(shimmer_pct, 2),
@@ -283,6 +377,7 @@ def analyze_audio_forensics(samples: np.ndarray, sr: int = 16000, source_label: 
     indicators = []
     detection_type = "Authentic Audio"
 
+    mean_f0 = pitch_res['mean_f0']
     jitter = pitch_res['jitter_pct']
     std_f0 = pitch_res['std_f0']
     voiced_ratio = pitch_res['voiced_ratio']
@@ -292,7 +387,8 @@ def analyze_audio_forensics(samples: np.ndarray, sr: int = 16000, source_label: 
     comb_detected = spec_res['vocoder_comb_detected']
 
     # ── CASE 1: Silence / Ambient / Music / Non-Vocal Audio ──
-    if rms_level < 0.004 or voiced_ratio < 0.18:
+    is_pure_music_tone = (mean_f0 >= 275.0 and dyn_range < 4.5 and flatness < 0.01)
+    if rms_level < 0.004 or voiced_ratio < 0.18 or is_pure_music_tone:
         return {
             'source': source_label,
             'duration_seconds': round(duration_sec, 2),
@@ -301,8 +397,8 @@ def analyze_audio_forensics(samples: np.ndarray, sr: int = 16000, source_label: 
             'authenticity_score': 0.95,
             'is_deepfake': False,
             'verdict': "AUTHENTIC HUMAN VOICE",
-            'detection_type': "Authentic Ambient / Silent Audio",
-            'indicators': ["Silent or non-vocal ambient audio detected without synthetic speech cues."],
+            'detection_type': "Authentic Ambient / Music / Non-Vocal Audio" if is_pure_music_tone else "Authentic Ambient / Silent Audio",
+            'indicators': ["Silent, musical, or non-vocal ambient audio detected without synthetic speech cues."],
             'metrics': {
                 'pitch': pitch_res,
                 'shimmer': shimmer_res,
@@ -312,36 +408,38 @@ def analyze_audio_forensics(samples: np.ndarray, sr: int = 16000, source_label: 
 
     # ── CASE 2: Active Voice Present -> Test for AI Cloning & Vocoders ──
     # 1. Pitch Monotony & Unnatural Jitter Stability (Robotic TTS & Clones)
-    if jitter < 0.18 and std_f0 < 5.0 and voiced_ratio >= 0.30:
-        indicators.append(f"Robotic Pitch Monotony: Unnatural fundamental frequency stability (Jitter: {jitter:.2f}% < 0.18%, F0 Std: {std_f0:.1f}Hz).")
-        risk_score += 0.40
-    elif jitter < 0.25 and std_f0 < 7.0 and dyn_range < 12.0:
-        indicators.append(f"Synthetic Pitch Consistency: Lacks organic human vocal cord fluctuations (Jitter: {jitter:.2f}%).")
-        risk_score += 0.25
+    if (jitter < 0.08 and std_f0 < 2.0 and voiced_ratio >= 0.30) or (jitter < 0.14 and std_f0 < 4.5 and shimmer < 1.5 and voiced_ratio >= 0.30):
+        indicators.append(f"Robotic Pitch Monotony: Unnatural fundamental frequency stability (Jitter: {jitter:.3f}%, F0 Std: {std_f0:.1f}Hz).")
+        risk_score += 0.44
+    elif jitter < 0.22 and std_f0 < 7.5 and shimmer < 1.3 and dyn_range < 14.0:
+        indicators.append(f"Synthetic Pitch Consistency: Lacks organic human vocal cord fluctuations (Jitter: {jitter:.2f}%, Shimmer: {shimmer:.2f}%).")
+        risk_score += 0.32
 
     # 2. Shimmer & Robotic Dynamics
-    if shimmer < 0.8 and dyn_range < 10.0 and voiced_ratio >= 0.30:
+    if shimmer < 0.85 and dyn_range < 14.0 and voiced_ratio >= 0.30:
         indicators.append(f"Flat Dynamic Envelope: Lacks natural human speech stress dynamics (Shimmer: {shimmer:.2f}%, Dynamic Range: {dyn_range:.1f}dB).")
-        risk_score += 0.25
+        risk_score += 0.32
 
     # 3. Spectral Vocoder Comb & Diffusion Noise
     if comb_detected:
         indicators.append("Neural Vocoder Comb Resonance: Upper formant phase distortion characteristic of AI voice upsampling.")
-        risk_score += 0.35
+        risk_score += 0.38
 
-    if flatness > 0.14 and voiced_ratio >= 0.30:
-        indicators.append(f"Metallic Vocoder Texture: High spectral entropy consistent with neural diffusion audio (Flatness: {flatness:.4f}).")
-        risk_score += 0.25
+    if flatness > 0.15 and voiced_ratio >= 0.30 and (dyn_range < 10.5 or jitter < 0.25 or shimmer < 1.5 or comb_detected):
+        indicators.append(f"Metallic Vocoder Texture: High spectral entropy paired with flat speech envelope (Flatness: {flatness:.4f}).")
+        risk_score += 0.34
+    elif flatness > 0.18 and voiced_ratio >= 0.30:
+        risk_score += 0.15
 
     # Composite Verdict
-    if len(indicators) >= 2 and risk_score >= 0.60:
-        risk_score = max(risk_score, 0.82)
+    if len(indicators) >= 2 and risk_score >= 0.55:
+        risk_score = max(risk_score, 0.80)
         detection_type = "High-Confidence AI Cloned / Synthesized Voice"
-    elif len(indicators) == 1 and risk_score >= 0.40:
-        risk_score = max(risk_score, 0.52)
-        detection_type = "Suspicious Acoustic Artifacts Detected"
+    elif len(indicators) == 1 and risk_score >= 0.38:
+        risk_score = max(risk_score, 0.56)
+        detection_type = "Suspicious Synthetic Acoustic Artifacts Detected"
     else:
-        risk_score = min(risk_score, 0.08)
+        risk_score = min(risk_score, 0.14 if risk_score > 0.10 else 0.08)
         indicators.append("Natural human vocal cord tremors, expressive pitch variation, and organic acoustic envelope verified.")
         detection_type = "Authentic Human Voice"
 
