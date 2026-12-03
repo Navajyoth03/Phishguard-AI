@@ -697,8 +697,14 @@ def parse_metadata(image: Image.Image, raw_bytes: bytes = None):
                     flags.append(f"C2PA Content Credentials indicate AI / edited provenance ('{matched_ai}' in {seg_name})")
                 else:
                     flags.append(f"AI provenance assertion ('{matched_ai}') detected in {seg_name} container")
-            elif is_c2pa_box and 'digitalcapture' not in txt and ('algorithmic' in txt or 'ai_generated' in txt or 'generative' in txt):
-                flags.append(f"C2PA Content Credentials indicate synthetic/algorithmic origin ({seg_name})")
+            elif is_c2pa_box and 'digitalcapture' not in txt and (
+                'algorithmic' in txt or 'ai_generated' in txt or 'generative' in txt
+                or (('edited' in txt or 'created' in txt) and not any(c in txt for c in [
+                    'lightroom', 'photoshop', 'snapseed', 'gimp', 'capture one', 'darktable',
+                    'nikon', 'canon', 'sony', 'leica', 'fujifilm', 'apple', 'pixel'
+                ]))
+            ):
+                flags.append(f"C2PA Content Credentials indicate synthetic/edited origin ({seg_name})")
             else:
                 matched_soft = [cue for cue in editor_soft_cues if cue in txt]
                 if matched_soft:
@@ -747,10 +753,10 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
     # ── CONTINUOUS CALIBRATED SUB-SCORES [0, 1] ──
     s_ela_disp = _sigmoid((ela_stats['tile_disparity_ratio'] - 2.30) / 0.40)
     s_ela_z = _sigmoid((ela_stats['ela_z'] - 3.6) / 0.90)
-    s_ela_subj = _sigmoid((ela_stats['subject_bg_disparity'] - 1.75) / 0.40) if ela_stats['mean_error'] > 0.7 else 0.05
-    s_ela = max(0.45 * s_ela_disp + 0.55 * s_ela_z, 0.85 * s_ela_z, 0.68 * s_ela_subj)
+    s_ela_subj = _sigmoid((ela_stats['subject_bg_disparity'] - 1.50) / 0.38) if ela_stats['mean_error'] > 0.7 else 0.05
+    s_ela = max(0.45 * s_ela_disp + 0.55 * s_ela_z, 0.85 * s_ela_z, 0.78 * s_ela_subj)
 
-    nz_eff = 0.35 * noise_stats['noise_dev_z'] + 0.65 * noise_stats.get('noise_dev_z2', noise_stats['noise_dev_z'])
+    nz_eff = 0.60 * noise_stats['noise_dev_z'] + 0.40 * noise_stats.get('noise_dev_z2', noise_stats['noise_dev_z'])
     s_noise_disp = _sigmoid((noise_stats['noise_disparity'] - 3.60) / 0.85)
     s_noise_z = _sigmoid((nz_eff - 5.20) / 1.40)
     s_noise_void = _sigmoid((noise_stats['noise_void_ratio'] - 3.20) / 0.70)
@@ -819,23 +825,40 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
     meta_hit = 1 if meta_stats['flags'] else 0
     clz_val = noise_stats.get('chroma_luma_z', 0.0)
     clz2_val = noise_stats.get('chroma_luma_z2', clz_val)
-    nz2_val = noise_stats.get('noise_dev_z2', noise_stats['noise_dev_z'])
     is_webp = (getattr(image, 'format', '') or '').upper() == 'WEBP' or (
         bool(raw_bytes) and raw_bytes[:4] == b'RIFF' and raw_bytes[8:12] == b'WEBP'
     )
-    is_tiny_thumb = min(H_orig, W_orig) < 240
+    is_tiny_thumb = min(H_orig, W_orig) < 160
 
-    # Composite chroma-void signature (multi-block confirmation so 1 WebP/bokeh outlier cannot false-alarm)
-    composite_chroma_void = (
-        min(H_orig, W_orig) >= 320
+    # Composite chroma-void signature:
+    #  1) Standard composite (requires >=280px and multi-block or high-ELA corroboration so 1 bokeh/WebP tile won't false-alarm)
+    #  2) Graphic/WebP/preview composite poster (>=225px with high ELA edge contrast + PRNU void + 2-block chroma mismatch)
+    composite_std = (
+        not is_webp
+        and min(H_orig, W_orig) >= 280
         and noise_stats['noise_std'] >= 0.50
         and clz_val >= 3.80
-        and clz2_val >= 2.50
+        and (clz2_val >= 2.00 or ela_stats['max_error'] >= 13.5)
         and noise_stats['noise_dev_z'] >= 5.50
-        and nz2_val >= 4.20
         and noise_stats['noise_void_ratio'] >= 2.00
-        and (not is_webp or s_ela >= 0.45 or (clz_val >= 5.50 and clz2_val >= 3.80))
     )
+    composite_graphic_webp = (
+        min(H_orig, W_orig) >= 225
+        and noise_stats['noise_std'] >= 0.50
+        and clz_val >= 2.85
+        and clz2_val >= 2.50
+        and noise_stats['noise_dev_z'] >= 4.50
+        and noise_stats['noise_void_ratio'] >= 2.50
+        and ela_stats['std_error'] >= 1.55
+        and ela_stats['max_error'] >= 14.0
+    )
+    composite_chroma_void = composite_std or composite_graphic_webp
+    if composite_chroma_void and not indicators:
+        indicators.append(
+            f"Composite chroma-to-grain discontinuity (z={clz_val:.1f}, void={noise_stats['noise_void_ratio']:.1f}x): "
+            f"Flattened graphic overlay or spliced cutout detected."
+        )
+
     # Independent tampering signals (chroma decoupling requires native non-thumbnail resolution & sensor floor or ELA)
     chroma_confirmed = composite_chroma_void or (
         s_chroma_luma >= 0.60 and (
@@ -862,10 +885,13 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
         top2 = sorted([s_ela, s_noise, s_chroma_luma, s_bag], reverse=True)[:2]
         risk_score = max(base, 0.64 + 0.22 * ((sum(top2) / 2.0 - 0.55) / 0.45))
     elif composite_chroma_void:
-        # Flattened composite / collage edit: strong PRNU noise void + multi-block chroma-luma decoupling
-        risk_score = max(base, 0.62 + 0.20 * min(1.0, (clz_val - 3.80) / 4.0))
-    elif not is_tiny_thumb and s_ela >= 0.85 and (s_ela_disp >= 0.55 or s_noise >= 0.45 or s_bag >= 0.50 or soft_edit_hit):
-        # Extreme corroborated double-JPEG compression splice
+        # Flattened composite / collage edit: strong PRNU noise void + chroma-luma decoupling
+        risk_score = max(base, 0.60 + 0.22 * min(1.0, max(0.0, clz_val - 3.00) / 4.5))
+    elif not is_tiny_thumb and s_ela >= 0.85 and (
+        ela_stats['ela_z'] >= 4.8 or ela_stats['tile_disparity_ratio'] >= 2.4
+        or s_noise >= 0.45 or s_bag >= 0.50 or soft_edit_hit
+    ):
+        # Extreme localized double-JPEG compression splice
         risk_score = max(base, 0.58 + 0.22 * ((s_ela - 0.85) / 0.15))
     elif s_fft_peak >= 0.70:
         # Clear 2D-FFT periodic generative upsampling lattice
