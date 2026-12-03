@@ -1185,9 +1185,11 @@ def analyze_video(url: str, text: str, dom_features: dict = None, video_frames: 
                 decoded_frames.append(np.array(im, dtype=np.float64))
 
             cv_res = test_video.analyze_numpy_frames(decoded_frames)
-            risk = cv_res['risk_score']
-            flags = cv_res['flags']
+            risk = float(cv_res['risk_score'])
+            flags = list(cv_res['flags'])
             metrics = cv_res['metrics']
+            if not cv_res.get('is_deepfake') and is_legit:
+                risk = min(risk, 0.12)
 
             feat_vec = np.array([
                 float(metrics.get('warping_ratio', 1.0)),

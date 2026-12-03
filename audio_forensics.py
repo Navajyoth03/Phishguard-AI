@@ -299,14 +299,17 @@ def compute_shimmer_and_energy(samples: np.ndarray, sr: int = 16000, frame_len_m
 
 def compute_spectral_vocoder_metrics(samples: np.ndarray, sr: int = 16000):
     """
-    Computes spectral flatness and harmonic vocoder cues across vocal frequencies (300Hz - 3500Hz).
-    Detects metallic synthesizer buzz and diffusion audio entropy.
-    (Avoids container-level high-frequency Opus compression cutoff false alarms).
+    Computes core & upper-band spectral flatness, vocoder comb cues, and
+    pause silence floor (quiet_floor_db) to detect both robotic TTS and modern
+    expressive neural vocoders (Edge TTS, ElevenLabs, RVC, Bark) without
+    false alarms on noisy real-world microphones or vintage recordings.
     """
     if len(samples) < 512:
         return {
             'spectral_flatness': 0.02,
+            'high_band_flatness': 0.15,
             'high_freq_ratio': 0.05,
+            'quiet_floor_db': -25.0,
             'vocoder_comb_detected': False,
             'vocoder_cutoff_detected': False
         }
@@ -328,6 +331,31 @@ def compute_spectral_vocoder_metrics(samples: np.ndarray, sr: int = 16000):
     else:
         spectral_flatness = 0.02
 
+    # Upper-band flatness (4000Hz - 7500Hz): neural vocoders flatten upper harmonic noise floors (>= 0.55)
+    hb_mask = (freqs >= 4000) & (freqs <= 7500)
+    hb_power = np.mean(power[hb_mask, :], axis=1) if np.any(hb_mask) else np.array([])
+    hb_power = hb_power[hb_power > 0]
+    if len(hb_power) > 5:
+        hb_flatness = float(np.exp(np.mean(np.log(hb_power + 1e-12))) / max(float(np.mean(hb_power)), 1e-12))
+    else:
+        hb_flatness = 0.15
+
+    # Pause/gap noise floor (dB below active speech median): neural TTS gates gaps to <= -52 dB
+    frame_len = max(256, int(sr * 0.040))
+    hop_len = frame_len // 2
+    rms_list = [
+        float(np.sqrt(np.mean(samples[i:i + frame_len] ** 2)))
+        for i in range(0, max(1, len(samples) - frame_len), hop_len)
+    ]
+    if len(rms_list) >= 4:
+        ra = np.array(rms_list, dtype=np.float64)
+        act = ra[ra > 0.015]
+        med_act = float(np.median(act)) if len(act) > 0 else max(float(np.median(ra)), 1e-3)
+        q_floor = float(np.percentile(ra, 8))
+        quiet_floor_db = float(20.0 * np.log10(max(q_floor, 1e-7) / max(med_act, 1e-4)))
+    else:
+        quiet_floor_db = -25.0
+
     # High frequency ratio (4000Hz-7000Hz vs core 300-3000Hz)
     core_mask = (freqs >= 300) & (freqs <= 3000)
     hf_mask = (freqs >= 4000) & (freqs <= 7000)
@@ -347,7 +375,9 @@ def compute_spectral_vocoder_metrics(samples: np.ndarray, sr: int = 16000):
 
     return {
         'spectral_flatness': round(spectral_flatness, 4),
+        'high_band_flatness': round(hb_flatness, 4),
         'high_freq_ratio': round(hf_ratio, 4),
+        'quiet_floor_db': round(quiet_floor_db, 1),
         'vocoder_comb_detected': comb_detected,
         'vocoder_cutoff_detected': comb_detected
     }
@@ -384,6 +414,8 @@ def analyze_audio_forensics(samples: np.ndarray, sr: int = 16000, source_label: 
     shimmer = shimmer_res['shimmer_pct']
     dyn_range = shimmer_res['dynamic_range_db']
     flatness = spec_res['spectral_flatness']
+    hb_flatness = spec_res.get('high_band_flatness', 0.15)
+    quiet_db = spec_res.get('quiet_floor_db', -25.0)
     comb_detected = spec_res['vocoder_comb_detected']
 
     # ── CASE 1: Silence / Ambient / Music / Non-Vocal Audio ──
@@ -420,24 +452,39 @@ def analyze_audio_forensics(samples: np.ndarray, sr: int = 16000, source_label: 
         indicators.append(f"Flat Dynamic Envelope: Lacks natural human speech stress dynamics (Shimmer: {shimmer:.2f}%, Dynamic Range: {dyn_range:.1f}dB).")
         risk_score += 0.32
 
-    # 3. Spectral Vocoder Comb & Diffusion Noise
+    # 3. Modern Expressive Neural Vocoder Synthesis (Digital Silence Gate + Upper-Band Vocoder Flatness)
+    if quiet_db <= -48.0 and hb_flatness >= 0.50 and flatness >= 0.10 and voiced_ratio >= 0.25:
+        indicators.append(
+            f"Neural Vocoder Synthesis Signature: Digital silence gate ({quiet_db:.1f}dB) paired with flat upper harmonics (HB Flatness: {hb_flatness:.2f})."
+        )
+        risk_score += 0.56
+    elif quiet_db <= -75.0 and hb_flatness >= 0.55 and voiced_ratio >= 0.25:
+        indicators.append(
+            f"Synthetic Vacuum Noise Floor: Non-microphone digital silence gaps ({quiet_db:.1f}dB) with synthetic upper spectrum."
+        )
+        risk_score += 0.50
+
+    # 4. Spectral Vocoder Comb & Diffusion Noise (guards against vintage continuous tape hiss where quiet_db > -18 dB)
     if comb_detected:
         indicators.append("Neural Vocoder Comb Resonance: Upper formant phase distortion characteristic of AI voice upsampling.")
         risk_score += 0.38
 
-    if flatness > 0.15 and voiced_ratio >= 0.30 and (dyn_range < 10.5 or jitter < 0.25 or shimmer < 1.5 or comb_detected):
+    if flatness > 0.15 and voiced_ratio >= 0.30 and (
+        (quiet_db <= -18.0 and (dyn_range < 10.5 or jitter < 0.25 or shimmer < 1.5 or comb_detected))
+        or (std_f0 < 3.0 and dyn_range < 11.0 and hb_flatness >= 0.50)
+    ):
         indicators.append(f"Metallic Vocoder Texture: High spectral entropy paired with flat speech envelope (Flatness: {flatness:.4f}).")
         risk_score += 0.34
-    elif flatness > 0.18 and voiced_ratio >= 0.30:
-        risk_score += 0.15
+    elif flatness > 0.18 and voiced_ratio >= 0.30 and quiet_db <= -18.0:
+        risk_score += 0.14
 
     # Composite Verdict
     if len(indicators) >= 2 and risk_score >= 0.55:
-        risk_score = max(risk_score, 0.80)
+        risk_score = max(risk_score, 0.82)
         detection_type = "High-Confidence AI Cloned / Synthesized Voice"
     elif len(indicators) == 1 and risk_score >= 0.38:
-        risk_score = max(risk_score, 0.56)
-        detection_type = "Suspicious Synthetic Acoustic Artifacts Detected"
+        risk_score = max(risk_score, 0.62 if quiet_db <= -48.0 else 0.56)
+        detection_type = "Neural TTS / AI Voice Synthesis Detected" if quiet_db <= -48.0 else "Suspicious Synthetic Acoustic Artifacts Detected"
     else:
         risk_score = min(risk_score, 0.14 if risk_score > 0.10 else 0.08)
         indicators.append("Natural human vocal cord tremors, expressive pitch variation, and organic acoustic envelope verified.")
