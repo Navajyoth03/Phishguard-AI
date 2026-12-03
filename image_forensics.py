@@ -17,6 +17,7 @@ Forensic signals (calibrated to avoid false alarms on blurry or sharp camera sho
 """
 
 import os
+import re
 import sys
 import io
 import math
@@ -97,8 +98,8 @@ def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
     ela_std = float(np.std(gray_diff_thumb))
     ela_max = float(np.max(gray_diff_thumb))
 
-    # 8x8 spatial tile grid processed tile-by-tile (low peak RAM even for 48MP photos)
-    grid = 8
+    # Spatial tile grid processed tile-by-tile (6x6 on <280px thumbnails so tiles contain >=4x4 JPEG MCUs)
+    grid = 6 if min(W, H) < 280 else 8
     th, tw = max(16, H // grid), max(16, W // grid)
     rows_n, cols_n = max(1, H // th), max(1, W // tw)
     norm90_list, norm95_list = [], []
@@ -390,9 +391,11 @@ def compute_noise_residual(gray_img: np.ndarray, rgb_img: np.ndarray = None):
             'noise_std': 0.0,
             'noise_disparity': 1.0,
             'noise_dev_z': 0.0,
+            'noise_dev_z2': 0.0,
             'noise_void_ratio': 1.0,
             'chroma_disparity': 1.0,
-            'chroma_luma_z': 0.0
+            'chroma_luma_z': 0.0,
+            'chroma_luma_z2': 0.0
         }
 
     arr = np.array(block_sigmas, dtype=np.float32)
@@ -404,16 +407,20 @@ def compute_noise_residual(gray_img: np.ndarray, rgb_img: np.ndarray = None):
             'noise_std': round(med_s, 3),
             'noise_disparity': 1.0,
             'noise_dev_z': 0.0,
+            'noise_dev_z2': 0.0,
             'noise_void_ratio': 1.0,
             'chroma_disparity': 1.0,
-            'chroma_luma_z': 0.0
+            'chroma_luma_z': 0.0,
+            'chroma_luma_z2': 0.0
         }
 
     p92 = float(np.percentile(arr, 92))
     p08 = float(np.percentile(arr, 8))
     noise_disparity = max(1.0, float(p92 / max(p08, 0.12)))
     mad_floor = max(mad_s, 0.15 * med_s, 0.08)
-    noise_dev_z = float(np.max(np.abs(arr - med_s)) / mad_floor)
+    nz_sorted = np.sort(np.abs(arr - med_s) / mad_floor)[::-1]
+    noise_dev_z = float(nz_sorted[0])
+    noise_dev_z2 = float(nz_sorted[1]) if len(nz_sorted) >= 2 else noise_dev_z
 
     if med_s >= 0.42:
         min_s = float(np.min(arr))
@@ -432,17 +439,22 @@ def compute_noise_residual(gray_img: np.ndarray, rgb_img: np.ndarray = None):
         cl_ratios = carr / np.maximum(arr, 0.20)
         cl_med = float(np.median(cl_ratios))
         cl_mad = float(np.median(np.abs(cl_ratios - cl_med))) * 1.4826
-        chroma_luma_z = float(np.max(np.abs(cl_ratios - cl_med)) / max(cl_mad, 0.22 * cl_med, 0.10))
+        cl_sorted = np.sort(np.abs(cl_ratios - cl_med) / max(cl_mad, 0.22 * cl_med, 0.10))[::-1]
+        chroma_luma_z = float(cl_sorted[0])
+        chroma_luma_z2 = float(cl_sorted[1]) if len(cl_sorted) >= 2 else chroma_luma_z
     else:
         chroma_luma_z = 0.0
+        chroma_luma_z2 = 0.0
 
     return {
         'noise_std': round(med_s, 3),
         'noise_disparity': round(noise_disparity, 3),
         'noise_dev_z': round(noise_dev_z, 2),
+        'noise_dev_z2': round(noise_dev_z2, 2),
         'noise_void_ratio': round(noise_void_ratio, 2),
         'chroma_disparity': round(chroma_disparity, 3),
-        'chroma_luma_z': round(chroma_luma_z, 2)
+        'chroma_luma_z': round(chroma_luma_z, 2),
+        'chroma_luma_z2': round(chroma_luma_z2, 2)
     }
 
 
@@ -594,15 +606,28 @@ def parse_metadata(image: Image.Image, raw_bytes: bytes = None):
 
     ai_strong_cues = [
         'stable diffusion', 'midjourney', 'dall-e', 'dall·e',
-        'flux', 'comfyui', 'adobe firefly', 'generative fill', 'generative expand',
+        'comfyui', 'adobe firefly', 'generative fill', 'generative expand',
         'trainedalgorithmicmedia', 'compositewithtrainedalgorithmicmedia',
-        'made with google ai', 'magic editor', 'reimagine',
+        'made with google ai', 'magic editor',
         'openai', 'chatgpt', 'gpt-4o', 'google imagen', 'imagen 3', 'imagen 2',
-        'claude', 'anthropic', 'faceapp', 'remini', 'invokeai', 'automatic1111'
+        'anthropic', 'claude ai', 'faceapp', 'remini', 'invokeai', 'automatic1111'
+    ]
+    ai_regex_cues = [
+        ('flux', re.compile(r'\b(?:black forest labs|flux[\.\-_ ]?(?:1|dev|pro|schnell))\b')),
+        ('reimagine', re.compile(r'\b(?:google\s+reimagine|magic\s+reimagine)\b')),
     ]
     editor_soft_cues = [
         'photoshop', 'lightroom', 'gimp', 'snapseed', 'picsart', 'canva', 'facetune'
     ]
+
+    def _find_ai_cue(text_lower: str):
+        for cue in ai_strong_cues:
+            if cue in text_lower:
+                return cue
+        for label, pat in ai_regex_cues:
+            if pat.search(text_lower):
+                return label
+        return None
 
     try:
         exif = image.getexif()
@@ -617,10 +642,9 @@ def parse_metadata(image: Image.Image, raw_bytes: bytes = None):
                 if tag_name in ['software', 'processingsoftware', 'imagedescription', 'artist']:
                     if tag_name in ['software', 'processingsoftware']:
                         software_tag = str(value)
-                    for cue in ai_strong_cues:
-                        if cue in val_str:
-                            flags.append(f"AI generation / edit signature in EXIF ({tag_name}): '{str(value)[:80]}'")
-                            break
+                    matched_ai = _find_ai_cue(val_str)
+                    if matched_ai:
+                        flags.append(f"AI generation / edit signature in EXIF ({tag_name}): '{str(value)[:80]}'")
                     else:
                         for cue in editor_soft_cues:
                             if cue in val_str:
@@ -639,10 +663,9 @@ def parse_metadata(image: Image.Image, raw_bytes: bytes = None):
             if k_l in ['parameters', 'prompt', 'workflow'] and len(v_l) > 8:
                 flags.append(f"Embedded AI generation prompt/workflow detected in image metadata ('{k}')")
                 continue
-            for cue in ai_strong_cues:
-                if cue in v_l:
-                    flags.append(f"AI provenance tag ('{cue}') detected in embedded metadata")
-                    break
+            matched_ai = _find_ai_cue(v_l)
+            if matched_ai:
+                flags.append(f"AI provenance tag ('{matched_ai}') detected in embedded metadata")
             else:
                 for cue in editor_soft_cues:
                     if cue in v_l:
@@ -668,15 +691,14 @@ def parse_metadata(image: Image.Image, raw_bytes: bytes = None):
             if is_c2pa_box:
                 c2pa_present = True
 
-            matched_strong = [cue for cue in ai_strong_cues if cue in txt]
-            if matched_strong:
-                label = matched_strong[0]
+            matched_ai = _find_ai_cue(txt)
+            if matched_ai:
                 if is_c2pa_box:
-                    flags.append(f"C2PA Content Credentials indicate AI / edited provenance ('{label}' in {seg_name})")
+                    flags.append(f"C2PA Content Credentials indicate AI / edited provenance ('{matched_ai}' in {seg_name})")
                 else:
-                    flags.append(f"AI provenance assertion ('{label}') detected in {seg_name} container")
-            elif is_c2pa_box and 'digitalcapture' not in txt and ('edited' in txt or 'created' in txt or 'algorithmic' in txt):
-                flags.append(f"C2PA Content Credentials indicate synthetic/edited origin ({seg_name})")
+                    flags.append(f"AI provenance assertion ('{matched_ai}') detected in {seg_name} container")
+            elif is_c2pa_box and 'digitalcapture' not in txt and ('algorithmic' in txt or 'ai_generated' in txt or 'generative' in txt):
+                flags.append(f"C2PA Content Credentials indicate synthetic/algorithmic origin ({seg_name})")
             else:
                 matched_soft = [cue for cue in editor_soft_cues if cue in txt]
                 if matched_soft:
@@ -725,11 +747,12 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
     # ── CONTINUOUS CALIBRATED SUB-SCORES [0, 1] ──
     s_ela_disp = _sigmoid((ela_stats['tile_disparity_ratio'] - 2.30) / 0.40)
     s_ela_z = _sigmoid((ela_stats['ela_z'] - 3.6) / 0.90)
-    s_ela_subj = _sigmoid((ela_stats['subject_bg_disparity'] - 1.35) / 0.35) if ela_stats['mean_error'] > 0.7 else 0.05
-    s_ela = max(0.45 * s_ela_disp + 0.55 * s_ela_z, 0.85 * s_ela_z, 0.92 * s_ela_subj)
+    s_ela_subj = _sigmoid((ela_stats['subject_bg_disparity'] - 1.75) / 0.40) if ela_stats['mean_error'] > 0.7 else 0.05
+    s_ela = max(0.45 * s_ela_disp + 0.55 * s_ela_z, 0.85 * s_ela_z, 0.68 * s_ela_subj)
 
+    nz_eff = 0.35 * noise_stats['noise_dev_z'] + 0.65 * noise_stats.get('noise_dev_z2', noise_stats['noise_dev_z'])
     s_noise_disp = _sigmoid((noise_stats['noise_disparity'] - 3.60) / 0.85)
-    s_noise_z = _sigmoid((noise_stats['noise_dev_z'] - 5.20) / 1.40)
+    s_noise_z = _sigmoid((nz_eff - 5.20) / 1.40)
     s_noise_void = _sigmoid((noise_stats['noise_void_ratio'] - 3.20) / 0.70)
     s_chroma = _sigmoid((noise_stats['chroma_disparity'] - 2.80) / 0.60)
     s_chroma_luma = _sigmoid((noise_stats.get('chroma_luma_z', 0.0) - 4.20) / 1.00)
@@ -795,21 +818,34 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
 
     meta_hit = 1 if meta_stats['flags'] else 0
     clz_val = noise_stats.get('chroma_luma_z', 0.0)
-    # Composite chroma-void signature (flattened Photoshop/poster edits that lose ELA but mismatch chroma + grain void)
+    clz2_val = noise_stats.get('chroma_luma_z2', clz_val)
+    nz2_val = noise_stats.get('noise_dev_z2', noise_stats['noise_dev_z'])
+    is_webp = (getattr(image, 'format', '') or '').upper() == 'WEBP' or (
+        bool(raw_bytes) and raw_bytes[:4] == b'RIFF' and raw_bytes[8:12] == b'WEBP'
+    )
+    is_tiny_thumb = min(H_orig, W_orig) < 240
+
+    # Composite chroma-void signature (multi-block confirmation so 1 WebP/bokeh outlier cannot false-alarm)
     composite_chroma_void = (
         min(H_orig, W_orig) >= 320
         and noise_stats['noise_std'] >= 0.50
         and clz_val >= 3.80
+        and clz2_val >= 2.50
         and noise_stats['noise_dev_z'] >= 5.50
+        and nz2_val >= 4.20
         and noise_stats['noise_void_ratio'] >= 2.00
+        and (not is_webp or s_ela >= 0.45 or (clz_val >= 5.50 and clz2_val >= 3.80))
     )
     # Independent tampering signals (chroma decoupling requires native non-thumbnail resolution & sensor floor or ELA)
     chroma_confirmed = composite_chroma_void or (
-        s_chroma_luma >= 0.60 and (s_ela >= 0.35 or (min(H_orig, W_orig) >= 360 and noise_stats['noise_std'] >= 0.45 and clz_val >= 10.0))
+        s_chroma_luma >= 0.60 and (
+            (not is_tiny_thumb and s_ela >= 0.35)
+            or (min(H_orig, W_orig) >= 360 and noise_stats['noise_std'] >= 0.45 and clz_val >= 10.0)
+        )
     )
     phys_hits = sum([
         1 if s_ela >= 0.55 else 0,
-        1 if (s_noise >= 0.65 and s_ela >= 0.35) or chroma_confirmed else 0,
+        1 if (s_noise >= 0.65 and s_ela >= 0.35 and not is_tiny_thumb) or chroma_confirmed else 0,
         1 if s_fft_peak >= 0.60 else 0,
         1 if s_seam >= 0.65 else 0,
     ])
@@ -821,20 +857,20 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
         risk_score = max(base, 0.66)
     elif total_hits >= 3 and phys_hits >= 2:
         risk_score = max(base, 0.78 + 0.15 * min(1.0, (max(s_ela, s_noise, s_fft_peak, s_chroma_luma) - 0.55) / 0.45))
-    elif (s_ela >= 0.55 and (s_noise >= 0.60 or s_chroma_luma >= 0.60 or s_bag >= 0.65 or soft_edit_hit)):
+    elif (not is_tiny_thumb and s_ela >= 0.55 and (s_noise >= 0.60 or s_chroma_luma >= 0.60 or s_bag >= 0.65 or soft_edit_hit)):
         # Strong corroborated splice: JPEG ELA mismatch + physical/metadata match
         top2 = sorted([s_ela, s_noise, s_chroma_luma, s_bag], reverse=True)[:2]
         risk_score = max(base, 0.64 + 0.22 * ((sum(top2) / 2.0 - 0.55) / 0.45))
     elif composite_chroma_void:
-        # Flattened composite / collage edit: strong PRNU noise void + chroma-luma decoupling
+        # Flattened composite / collage edit: strong PRNU noise void + multi-block chroma-luma decoupling
         risk_score = max(base, 0.62 + 0.20 * min(1.0, (clz_val - 3.80) / 4.0))
-    elif s_ela >= 0.85:
-        # Extreme isolated double-JPEG compression splice
+    elif not is_tiny_thumb and s_ela >= 0.85 and (s_ela_disp >= 0.55 or s_noise >= 0.45 or s_bag >= 0.50 or soft_edit_hit):
+        # Extreme corroborated double-JPEG compression splice
         risk_score = max(base, 0.58 + 0.22 * ((s_ela - 0.85) / 0.15))
     elif s_fft_peak >= 0.70:
         # Clear 2D-FFT periodic generative upsampling lattice
         risk_score = max(base, 0.56 + 0.24 * ((s_fft_peak - 0.70) / 0.30))
-    elif s_chroma_luma >= 0.85 and (s_ela >= 0.40 or (min(H_orig, W_orig) >= 360 and noise_stats['noise_std'] >= 0.45 and clz_val >= 12.0)):
+    elif s_chroma_luma >= 0.85 and ((not is_tiny_thumb and s_ela >= 0.40) or (min(H_orig, W_orig) >= 360 and noise_stats['noise_std'] >= 0.45 and clz_val >= 12.0)):
         risk_score = max(base, 0.58 + 0.20 * ((s_chroma_luma - 0.85) / 0.15))
     else:
         # Single luminance/thumbnail variation without ELA/FFT/Meta confirmation stays <= 36% (Authentic)
