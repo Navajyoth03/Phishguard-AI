@@ -82,12 +82,26 @@ def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
     buf90.seek(0)
     resaved90 = Image.open(buf90)
     diff = ImageChops.difference(orig_rgb, resaved90)
+    resaved90.close()
+    buf90.close()
 
     # Secondary Q=95 ELA
     buf95 = io.BytesIO()
     orig_rgb.save(buf95, format='JPEG', quality=95)
     buf95.seek(0)
-    diff95 = ImageChops.difference(orig_rgb, Image.open(buf95))
+    resaved95 = Image.open(buf95)
+    diff95 = ImageChops.difference(orig_rgb, resaved95)
+    resaved95.close()
+    buf95.close()
+
+    # Tertiary Q=75 JPEG Ghost ELA (exposes Q=65..80 splices and smoothed inpainting hidden at Q=90)
+    buf75 = io.BytesIO()
+    orig_rgb.save(buf75, format='JPEG', quality=75)
+    buf75.seek(0)
+    resaved75 = Image.open(buf75)
+    diff75 = ImageChops.difference(orig_rgb, resaved75)
+    resaved75.close()
+    buf75.close()
 
     # Build compact thumbnail for stats summary + base64 PNG UI heatmap (avoids 45MB JSON!)
     thumb_diff = diff.copy()
@@ -102,7 +116,7 @@ def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
     grid = 6 if min(W, H) < 280 else 8
     th, tw = max(16, H // grid), max(16, W // grid)
     rows_n, cols_n = max(1, H // th), max(1, W // tw)
-    norm90_list, norm95_list = [], []
+    norm90_list, norm95_list, norm75_list = [], [], []
     center_norms, bg_norms = [], []
 
     for r in range(rows_n):
@@ -112,10 +126,12 @@ def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
             t_orig = orig_rgb.crop(box)
             t_d90 = diff.crop(box)
             t_d95 = diff95.crop(box)
+            t_d75 = diff75.crop(box)
             if max(tw, th) > 320:
                 t_orig.thumbnail((256, 256), Image.Resampling.BILINEAR)
                 t_d90.thumbnail((256, 256), Image.Resampling.BILINEAR)
                 t_d95.thumbnail((256, 256), Image.Resampling.BILINEAR)
+                t_d75.thumbnail((256, 256), Image.Resampling.BILINEAR)
 
             p_gray = np.array(t_orig.convert('L'), dtype=np.float32)
             if p_gray.size < 64:
@@ -130,16 +146,21 @@ def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
 
             t_ela90 = float(np.mean(np.array(t_d90, dtype=np.float32)))
             t_ela95 = float(np.mean(np.array(t_d95, dtype=np.float32)))
+            t_ela75 = float(np.mean(np.array(t_d75, dtype=np.float32)))
             denom = (t_grad ** 0.65) + 2.5
             n90 = t_ela90 / denom
             n95 = t_ela95 / denom
+            n75 = t_ela75 / denom
             norm90_list.append(n90)
             norm95_list.append(n95)
+            norm75_list.append(n75)
 
             if 1 <= r <= rows_n - 2 and 1 <= c <= cols_n - 2:
                 center_norms.append(n90)
             else:
                 bg_norms.append(n90)
+
+    del diff, diff95, diff75
 
     if len(norm90_list) >= 6:
         a90 = np.array(norm90_list, dtype=np.float32)
@@ -153,10 +174,16 @@ def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
         med95 = float(np.median(a95))
         mad95 = float(np.median(np.abs(a95 - med95)))
         ela95_z = float((np.max(a95) - med95) / max(1.4826 * mad95, 0.14 * med95, 0.04))
+
+        a75 = np.array(norm75_list, dtype=np.float32)
+        med75 = float(np.median(a75))
+        mad75 = float(np.median(np.abs(a75 - med75)))
+        ela75_z = float((np.max(a75) - med75) / max(1.4826 * mad75, 0.14 * med75, 0.05))
     else:
         tile_disparity_ratio = 1.0
         ela_z = 0.0
         ela95_z = 0.0
+        ela75_z = 0.0
 
     if center_norms and bg_norms:
         c_n = float(np.mean(center_norms))
@@ -184,7 +211,8 @@ def compute_ela(image: Image.Image, quality: int = 90, scale: int = 15):
         'max_error': round(ela_max, 1),
         'tile_disparity_ratio': round(tile_disparity_ratio, 3),
         'subject_bg_disparity': round(subject_bg_disparity, 3),
-        'ela_z': round(max(ela_z, ela95_z), 2)
+        'ela_z': round(max(ela_z, ela95_z), 2),
+        'ela_ghost_z': round(ela75_z, 2)
     }
 
     return stats, h_b64, gray_diff_thumb, heatmap_img
@@ -753,8 +781,10 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
     # ── CONTINUOUS CALIBRATED SUB-SCORES [0, 1] ──
     s_ela_disp = _sigmoid((ela_stats['tile_disparity_ratio'] - 2.30) / 0.40)
     s_ela_z = _sigmoid((ela_stats['ela_z'] - 3.6) / 0.90)
+    ela_ghost_z = ela_stats.get('ela_ghost_z', 0.0)
+    s_ela_ghost = _sigmoid((ela_ghost_z - 3.60) / 0.55) if min(H_orig, W_orig) >= 200 else 0.05
     s_ela_subj = _sigmoid((ela_stats['subject_bg_disparity'] - 1.50) / 0.38) if ela_stats['mean_error'] > 0.7 else 0.05
-    s_ela = max(0.45 * s_ela_disp + 0.55 * s_ela_z, 0.85 * s_ela_z, 0.78 * s_ela_subj)
+    s_ela = max(0.45 * s_ela_disp + 0.55 * s_ela_z, 0.85 * s_ela_z, 0.95 * s_ela_ghost, 0.78 * s_ela_subj)
 
     nz_eff = 0.60 * noise_stats['noise_dev_z'] + 0.40 * noise_stats.get('noise_dev_z2', noise_stats['noise_dev_z'])
     s_noise_disp = _sigmoid((noise_stats['noise_disparity'] - 3.60) / 0.85)
@@ -771,8 +801,9 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
 
     indicators = []
     if s_ela >= 0.55:
+        ela_z_disp = max(ela_stats['ela_z'], ela_stats.get('ela_ghost_z', 0.0))
         indicators.append(
-            f"Localized ELA compression disparity ({ela_stats['tile_disparity_ratio']:.2f}x, z={ela_stats['ela_z']:.1f}): "
+            f"Localized ELA compression disparity ({ela_stats['tile_disparity_ratio']:.2f}x, z={ela_z_disp:.1f}): "
             f"Region shows distinct JPEG compression history consistent with splicing or editing."
         )
     if s_chroma_luma >= 0.40 and noise_stats.get('noise_void_ratio', 1.0) >= 2.0:
@@ -887,12 +918,17 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
     elif composite_chroma_void:
         # Flattened composite / collage edit: strong PRNU noise void + chroma-luma decoupling
         risk_score = max(base, 0.60 + 0.22 * min(1.0, max(0.0, clz_val - 3.00) / 4.5))
-    elif not is_tiny_thumb and s_ela >= 0.85 and (
-        ela_stats['ela_z'] >= 4.8 or ela_stats['tile_disparity_ratio'] >= 2.4
-        or s_noise >= 0.45 or s_bag >= 0.50 or soft_edit_hit
+    elif not is_tiny_thumb and (
+        (min(H_orig, W_orig) >= 280 and ela_ghost_z >= (5.50 if is_webp else 4.20))
+        or (s_ela >= 0.85 and (
+            ela_stats['ela_z'] >= 4.8 or ela_stats['tile_disparity_ratio'] >= 2.4
+            or s_noise >= 0.45 or s_bag >= 0.50 or soft_edit_hit
+        ))
     ):
-        # Extreme localized double-JPEG compression splice
-        risk_score = max(base, 0.58 + 0.22 * ((s_ela - 0.85) / 0.15))
+        # Extreme localized double-JPEG compression / JPEG Ghost splice
+        ghost_sev = max(0.0, (ela_ghost_z - 4.20) / 3.50) if ela_ghost_z >= 4.20 else 0.0
+        ela_sev = max(0.0, (s_ela - 0.85) / 0.15) if s_ela >= 0.85 else 0.0
+        risk_score = max(base, 0.58 + 0.22 * min(1.0, max(ghost_sev, ela_sev)))
     elif s_fft_peak >= 0.70:
         # Clear 2D-FFT periodic generative upsampling lattice
         risk_score = max(base, 0.56 + 0.24 * ((s_fft_peak - 0.70) / 0.30))
@@ -910,30 +946,49 @@ def analyze_image_forensics(image: Image.Image, filename: str = "image.png", raw
     if api_key:
         try:
             import json as _json
-            import google.generativeai as _genai
-            _genai.configure(api_key=api_key)
+            import requests as _req
             _vis_img = image.convert('RGB')
             _vis_img.thumbnail((640, 640), Image.Resampling.BILINEAR)
-            _model = _genai.GenerativeModel('gemini-2.0-flash')
+            _vbuf = io.BytesIO()
+            _vis_img.save(_vbuf, format='JPEG', quality=88)
+            _vb64 = base64.b64encode(_vbuf.getvalue()).decode('ascii')
             _prompt = (
                 "Analyze this image strictly as a digital forensics expert. "
-                "Is it a raw/authentic single-shot photograph, OR is it AI-generated, "
-                "deepfaked, photoshopped, or a multi-photo graphic collage poster? "
+                "Classify whether it is an authentic real-world photograph, OR whether it is "
+                "AI-generated, AI-edited (e.g., surreal dispersion/smoke effects, swapped face, "
+                "impossible lighting, warped anatomy/text, visible AI sparkle/badge), photoshopped, "
+                "or a multi-photo graphic collage poster. Do NOT mark normal selfies or compressed "
+                "camera photos as fake. "
                 'Reply ONLY with JSON: {"is_edited_or_ai": true/false, "confidence": 0.0-1.0, "reason": "short sentence"}'
             )
-            _resp = _model.generate_content([_prompt, _vis_img])
-            _raw = (_resp.text or "").strip()
-            _s = _raw.find('{')
-            _e = _raw.rfind('}')
-            if _s != -1 and _e > _s:
-                _gj = _json.loads(_raw[_s:_e + 1])
-                _g_conf = float(_gj.get('confidence', 0.0))
-                if _gj.get('is_edited_or_ai') and _g_conf >= 0.70:
-                    risk_score = max(risk_score, min(0.95, 0.60 + 0.35 * _g_conf))
-                    if _gj.get('reason'):
-                        indicators.insert(0, f"Visual AI Forensics: {_gj['reason'][:140]}")
-                elif _gj.get('is_edited_or_ai') is False and _g_conf >= 0.80 and total_hits == 0:
-                    risk_score = min(risk_score, 0.18)
+            _payload = {
+                "contents": [{
+                    "parts": [
+                        {"text": _prompt},
+                        {"inline_data": {"mime_type": "image/jpeg", "data": _vb64}}
+                    ]
+                }],
+                "generationConfig": {"temperature": 0.1, "maxOutputTokens": 200}
+            }
+            for _mname in ("gemini-2.5-flash", "gemini-2.0-flash"):
+                _url = f"https://generativelanguage.googleapis.com/v1beta/models/{_mname}:generateContent?key={api_key}"
+                _r = _req.post(_url, json=_payload, timeout=12)
+                if _r.status_code == 200:
+                    _cands = _r.json().get("candidates") or []
+                    _parts = (_cands[0].get("content") or {}).get("parts") or [] if _cands else []
+                    _raw = (_parts[0].get("text") or "").strip() if _parts else ""
+                    _s = _raw.find('{')
+                    _e = _raw.rfind('}')
+                    if _s != -1 and _e > _s:
+                        _gj = _json.loads(_raw[_s:_e + 1])
+                        _g_conf = float(_gj.get('confidence', 0.0))
+                        if _gj.get('is_edited_or_ai') and _g_conf >= 0.70:
+                            risk_score = max(risk_score, min(0.95, 0.60 + 0.35 * _g_conf))
+                            if _gj.get('reason'):
+                                indicators.insert(0, f"Visual AI Forensics: {_gj['reason'][:140]}")
+                        elif _gj.get('is_edited_or_ai') is False and _g_conf >= 0.80 and total_hits == 0:
+                            risk_score = min(risk_score, 0.18)
+                    break
         except Exception:
             pass
 
