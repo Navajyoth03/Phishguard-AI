@@ -6,22 +6,11 @@
   let monitorInterval = null;
   let isCapturingAudio = false;
 
-  function captureAudioSnippet(mediaEl) {
-    if (
-      !mediaEl || isCapturingAudio || mediaEl.paused || mediaEl.ended ||
-      mediaEl.muted || mediaEl.volume === 0 || mediaEl.readyState < 2
-    ) {
-      return;
-    }
-    if (mediaEl.tagName === 'VIDEO') {
-      const rect = mediaEl.getBoundingClientRect();
-      if (rect.width < 120 || rect.height < 90) return;
-    }
-
-    const captureUrl = window.location.href;
+  function captureAudioSnippet(videoEl) {
+    if (!videoEl || isCapturingAudio || videoEl.paused || videoEl.ended) return;
     try {
-      if (typeof mediaEl.captureStream !== 'function') return;
-      const stream = mediaEl.captureStream();
+      if (typeof videoEl.captureStream !== 'function') return;
+      const stream = videoEl.captureStream();
       const audioTracks = stream.getAudioTracks();
       if (!audioTracks || audioTracks.length === 0) return;
 
@@ -37,27 +26,13 @@
       recorder.onstop = () => {
         isCapturingAudio = false;
         if (chunks.length === 0) return;
-        if (
-          !mediaEl || mediaEl.paused || mediaEl.ended ||
-          mediaEl.muted || window.location.href !== captureUrl
-        ) {
-          return;
-        }
         const blob = new Blob(chunks, { type: 'audio/webm' });
         const reader = new FileReader();
         reader.onloadend = () => {
-          if (!chrome?.runtime?.id) {
-            if (monitorInterval) clearInterval(monitorInterval);
-            return;
-          }
-          try {
-            chrome.runtime.sendMessage({
-              action: 'audioPlaybackSnippet',
-              audio_base64: reader.result
-            }).catch(() => {});
-          } catch (_) {
-            if (monitorInterval) clearInterval(monitorInterval);
-          }
+          chrome.runtime.sendMessage({
+            action: 'audioPlaybackSnippet',
+            audio_base64: reader.result
+          }).catch(() => {});
         };
         reader.readAsDataURL(blob);
       };
@@ -75,47 +50,36 @@
 
   function sendVideoCrop(videoEl) {
     if (!videoEl || videoEl.paused || videoEl.ended || videoEl.readyState < 2) return;
-    if (videoEl.closest && videoEl.closest('ytd-video-preview, #video-preview-container')) return;
     const rect = videoEl.getBoundingClientRect();
-    if (rect.width < 160 || rect.height < 90 || rect.bottom <= 0 || rect.top >= window.innerHeight) return;
+    if (rect.width < 120 || rect.height < 90) return;
 
-    if (!chrome?.runtime?.id) {
-      if (monitorInterval) clearInterval(monitorInterval);
-      return;
-    }
-
-    try {
-      chrome.runtime.sendMessage({
-        action: 'videoPlaybackStarted',
-        rect: {
-          x: Math.max(0, rect.left),
-          y: Math.max(0, rect.top),
-          width: rect.width,
-          height: rect.height,
-          viewport_width: window.innerWidth,
-          viewport_height: window.innerHeight
-        }
-      }).catch(() => {});
-    } catch (_) {
-      if (monitorInterval) clearInterval(monitorInterval);
-    }
+    chrome.runtime.sendMessage({
+      action: 'videoPlaybackStarted',
+      rect: {
+        x: Math.max(0, rect.left),
+        y: Math.max(0, rect.top),
+        width: rect.width,
+        height: rect.height,
+        viewport_width: window.innerWidth,
+        viewport_height: window.innerHeight
+      }
+    }).catch(() => {});
   }
 
-  function startMonitoring(mediaEl) {
-    if (!mediaEl || (mediaEl.closest && mediaEl.closest('ytd-video-preview, #video-preview-container'))) return;
-    activeVideoEl = mediaEl;
+  function startMonitoring(videoEl) {
+    activeVideoEl = videoEl;
     if (monitorInterval) clearInterval(monitorInterval);
 
     // Initial checks ~1.2s after play starts (past black screen/spinner)
     setTimeout(() => {
-      if (mediaEl.tagName === 'VIDEO') sendVideoCrop(mediaEl);
-      captureAudioSnippet(mediaEl);
+      sendVideoCrop(videoEl);
+      captureAudioSnippet(videoEl);
     }, 1200);
 
     // Continuous checking: checks video frames and live audio throughout playback every 5 seconds
     monitorInterval = setInterval(() => {
       if (activeVideoEl && !activeVideoEl.paused && !activeVideoEl.ended) {
-        if (activeVideoEl.tagName === 'VIDEO') sendVideoCrop(activeVideoEl);
+        sendVideoCrop(activeVideoEl);
         captureAudioSnippet(activeVideoEl);
       } else if (!activeVideoEl || activeVideoEl.paused || activeVideoEl.ended) {
         clearInterval(monitorInterval);
@@ -126,13 +90,13 @@
 
   // Use capture phase on document to catch 'play' and 'playing' events
   document.addEventListener('play', (e) => {
-    if (e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+    if (e.target && e.target.tagName === 'VIDEO') {
       startMonitoring(e.target);
     }
   }, true);
 
   document.addEventListener('playing', (e) => {
-    if (e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+    if (e.target && e.target.tagName === 'VIDEO') {
       startMonitoring(e.target);
     }
   }, true);
@@ -143,15 +107,6 @@
       monitorInterval = null;
     }
   }, true);
-
-  // Stop stale timers when YouTube SPA navigates to non-video tabs (e.g. /posts)
-  window.addEventListener('yt-navigate-start', () => {
-    if (monitorInterval) {
-      clearInterval(monitorInterval);
-      monitorInterval = null;
-    }
-    activeVideoEl = null;
-  });
 
   // ── IN-PAGE FLOATING FORENSICS HUD ─────────────────────────────
   function getOrCreateHUD() {

@@ -114,111 +114,6 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 // ── CONTEXT MENU IMAGE FORENSICS ───────────────────────────────
-function arrayBufferToDataUrl(buffer, mimeType = 'image/jpeg') {
-  const bytes = new Uint8Array(buffer);
-  const chunks = [];
-  const step = 0x8000;
-  for (let i = 0; i < bytes.length; i += step) {
-    chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
-  }
-  return `data:${mimeType};base64,${btoa(chunks.join(''))}`;
-}
-
-async function acquireImagePayload(imgUrl, tab) {
-  const cleanName = (() => {
-    try {
-      const p = new URL(imgUrl).pathname.split('/').pop();
-      return p && p.length <= 80 ? p : 'web_image.jpg';
-    } catch (_) {
-      return 'web_image.jpg';
-    }
-  })();
-
-  if (imgUrl.startsWith('data:image/svg')) {
-    throw new Error('SVG vector graphics are not inspectable raster images.');
-  }
-  if (imgUrl.startsWith('data:image')) {
-    return { image: imgUrl, filename: 'inline_image.png' };
-  }
-
-  // 1. Try direct fetch from extension SW (preserves exact raw C2PA/EXIF bytes & browser session cookies)
-  if (imgUrl.startsWith('http://') || imgUrl.startsWith('https://')) {
-    try {
-      const imgRes = await fetch(imgUrl, { signal: AbortSignal.timeout(12000) });
-      if (imgRes.ok) {
-        const ct = (imgRes.headers.get('content-type') || '').toLowerCase();
-        if (ct.includes('svg')) {
-          throw new Error('SVG vector graphics are not inspectable raster images.');
-        }
-        if (!ct.includes('text/html') && !ct.includes('avif')) {
-          const buf = await imgRes.arrayBuffer();
-          if (buf.byteLength > 256 && buf.byteLength <= 18 * 1024 * 1024) {
-            const mime = ct.startsWith('image/') ? ct.split(';')[0] : 'image/jpeg';
-            return { image: arrayBufferToDataUrl(buf, mime), filename: cleanName };
-          }
-        }
-      }
-    } catch (e) {
-      if (e.message && e.message.includes('SVG')) throw e;
-    }
-  }
-
-  // 2. Fallback inside active tab (handles blob: URLs on ChatGPT/Gemini, Referer-gated CDNs, and DOM images)
-  if (tab && tab.id) {
-    try {
-      const injected = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        args: [imgUrl],
-        func: async (targetUrl) => {
-          try {
-            const resp = await fetch(targetUrl, { credentials: 'include' });
-            if (resp.ok) {
-              const blob = await resp.blob();
-              if (blob.type && blob.type.includes('svg')) return { error: 'SVG_UNSUPPORTED' };
-              if (blob.size > 256 && blob.size <= 18 * 1024 * 1024 && !blob.type.includes('html')) {
-                const dataUrl = await new Promise((resolve) => {
-                  const reader = new FileReader();
-                  reader.onloadend = () => resolve(reader.result);
-                  reader.onerror = () => resolve(null);
-                  reader.readAsDataURL(blob);
-                });
-                if (dataUrl) return { dataUrl };
-              }
-            }
-          } catch (_) {}
-
-          // Canvas fallback for untainted loaded <img> elements matching targetUrl
-          try {
-            const imgs = Array.from(document.images || []);
-            const match = imgs.find(im => im.currentSrc === targetUrl || im.src === targetUrl);
-            if (match && match.complete && match.naturalWidth > 0) {
-              const canvas = document.createElement('canvas');
-              canvas.width = Math.min(match.naturalWidth, 1600);
-              canvas.height = Math.round(match.naturalHeight * (canvas.width / match.naturalWidth));
-              const ctx = canvas.getContext('2d');
-              ctx.drawImage(match, 0, 0, canvas.width, canvas.height);
-              return { dataUrl: canvas.toDataURL('image/png') };
-            }
-          } catch (_) {}
-          return null;
-        }
-      });
-      const out = injected?.[0]?.result;
-      if (out?.error === 'SVG_UNSUPPORTED') {
-        throw new Error('SVG vector graphics are not inspectable raster images.');
-      }
-      if (out?.dataUrl) {
-        return { image: out.dataUrl, filename: cleanName };
-      }
-    } catch (e) {
-      if (e.message && e.message.includes('SVG')) throw e;
-    }
-  }
-
-  // 3. Last resort: let backend download the public URL directly
-  return { image_url: imgUrl, filename: cleanName };
-}
-
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === 'phishguard-inspect-image') {
     const imgUrl = info.srcUrl;
@@ -234,32 +129,14 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
     try {
       const backend = await resolveActiveBackend();
-      const payloadObj = await acquireImagePayload(imgUrl, tab);
-      const reqBody = JSON.stringify(payloadObj);
-      let res = await fetch(`${backend.url}/analyze_image_file`, {
+      const res = await fetch(`${backend.url}/analyze_image_file`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: reqBody,
-        signal: AbortSignal.timeout(45000)
+        body: JSON.stringify({ image_url: imgUrl })
       });
 
-      if (res.status === 502 || res.status === 503) {
-        await sleep(3000);
-        res = await fetch(`${backend.url}/analyze_image_file`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: reqBody,
-          signal: AbortSignal.timeout(45000)
-        });
-      }
-
       if (!res.ok) {
-        let detail = `Server returned HTTP ${res.status}`;
-        try {
-          const errJson = await res.json();
-          if (errJson?.error) detail = errJson.error;
-        } catch (_) {}
-        throw new Error(detail);
+        throw new Error(`Server returned HTTP ${res.status}`);
       }
 
       const data = await res.json();
@@ -283,8 +160,12 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
           data: data
         }).catch(() => {});
 
-        // Update badge safely on active tab (handles closed/navigated tabs without throwing)
-        setBadge(tab.id, `${pct}%`, isTampered ? '#EF4444' : '#10B981');
+        // Update badge on active tab
+        chrome.action.setBadgeText({ tabId: tab.id, text: `${pct}%` });
+        chrome.action.setBadgeBackgroundColor({
+          tabId: tab.id,
+          color: isTampered ? '#EF4444' : '#10B981'
+        });
       }
 
       try {
@@ -299,7 +180,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       } catch (e) {}
 
     } catch (err) {
-      console.warn('[PhishGuard] Context menu image analysis note:', err.message || err);
+      console.error('[PhishGuard] Context menu image analysis failed:', err);
       if (tab && tab.id) {
         chrome.tabs.sendMessage(tab.id, {
           action: 'showImageForensicsToast',
@@ -313,11 +194,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 // ── TAB ANALYSIS ──────────────────────────────────────────────
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (changeInfo.url || changeInfo.status === 'loading') {
-    delete activeTabAudioSnippets[tabId];
-  }
-  const isSpaNav = Boolean(changeInfo.url && tab.status === 'complete' && !changeInfo.status);
-  if (changeInfo.status !== 'complete' && !isSpaNav) return;
+  if (changeInfo.status !== 'complete') return;
   if (!tab.url) return;
   if (!tab.url.startsWith('http://') && !tab.url.startsWith('https://') && !tab.url.startsWith('file://')) return;
 
@@ -331,7 +208,6 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
   let pageText = '';
   let domFeatures = {};
   let videoFrames = liveVideoFrames || [];
-  let detectedPlayerRect = null;
 
   try {
     const res = await chrome.scripting.executeScript({
@@ -342,28 +218,11 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
           let t = (mainEl ? mainEl.innerText : '') || document.body.innerText || document.body.textContent || '';
           let textContent = t.replace(/\s+/g, ' ').trim().substring(0, 3500);
 
-          // Only analyze video elements that are visible and actively playing (ignore hidden/paused/hover previews)
-          const playingVideos = Array.from(document.querySelectorAll('video')).filter(v => {
-            if (v.paused || v.ended || v.readyState < 2) return false;
-            if (v.closest('ytd-video-preview, #video-preview-container')) return false;
-            const r = v.getBoundingClientRect();
-            return r.width >= 160 && r.height >= 90 && r.bottom > 0 && r.top < window.innerHeight;
-          });
-          let videoEl = playingVideos[0] || null;
+          let videoEl = document.querySelector('video');
           let hasVideo = !!videoEl;
-          let autoRect = null;
           let frames = [];
 
           if (videoEl) {
-            const vr = videoEl.getBoundingClientRect();
-            autoRect = {
-              x: Math.max(0, vr.left),
-              y: Math.max(0, vr.top),
-              width: vr.width,
-              height: vr.height,
-              viewport_width: window.innerWidth,
-              viewport_height: window.innerHeight
-            };
             try {
               const canvas = document.createElement('canvas');
               canvas.width = 320;
@@ -430,15 +289,11 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
           const hasAlarmAudio = audioSrcs.some(src => /alarm|siren|alert|warning|beep|emergency|police|critical/.test(src));
           const hasTtsAudio = audioSrcs.some(src => /tts|speech|voice|synthesiz|say/.test(src));
           const hasWebAudio = typeof window.AudioContext !== 'undefined' || typeof window.webkitAudioContext !== 'undefined';
-          const isMediaPlaying = Array.from(document.querySelectorAll('video, audio')).some(
-            m => !m.paused && !m.ended && !m.muted && m.volume > 0 && m.readyState >= 2
-          );
 
           let features = {
             has_video: hasVideo,
             frames_captured: frames.length,
             has_audio: hasAudio,
-            is_media_playing: isMediaPlaying,
             has_autoplay_audio: hasAutoplayAudio,
             has_alarm_audio: hasAlarmAudio,
             has_tts_audio: hasTtsAudio,
@@ -454,25 +309,22 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
             input_count: inputCount,
             has_fixed_overlay: hasFixedOverlay
           };
-          return { text: textContent, features: features, frames: frames, playerRect: autoRect };
-        } catch { return { text: '', features: {}, frames: [], playerRect: null }; }
+          return { text: textContent, features: features, frames: frames };
+        } catch { return { text: '', features: {}, frames: [] }; }
       },
     });
 
     if (res?.[0]?.result) {
       pageText = res[0].result.text;
       domFeatures = res[0].result.features;
-      if (!liveVideoFrames || liveVideoFrames.length === 0) {
-        videoFrames = res[0].result.frames || [];
-      }
-      detectedPlayerRect = res[0].result.playerRect || null;
+      videoFrames = res[0].result.frames || [];
     }
   } catch (e) {
     console.warn(`[PhishGuard] Script injection note for tab ${tabId}:`, e.message);
   }
 
-  // Cross-Origin / Screen Capture Fallback (only when an active visible video is actually playing)
-  if (!liveAudio && domFeatures.has_video && videoFrames.length === 0 && tab.windowId) {
+  // Cross-Origin / Screen Capture Fallback (e.g. YouTube, iframes, external CDNs)
+  if (domFeatures.has_video && videoFrames.length === 0 && tab.windowId) {
     try {
       for (let i = 0; i < 4; i++) {
         const tabCap = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 50 });
@@ -486,16 +338,12 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
     }
   }
 
-  if (!liveAudio && !domFeatures.is_media_playing) {
-    delete activeTabAudioSnippets[tabId];
-  }
-
   const payload = {
     url: tab.url,
     text: pageText,
     dom_features: domFeatures,
     video_frames: videoFrames,
-    player_rect: playerRect || detectedPlayerRect,
+    player_rect: playerRect,
     audio: liveAudio || activeTabAudioSnippets[tabId] || null
   };
 
@@ -549,7 +397,7 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
           }
         });
       } catch (cloudErr) {
-        console.warn('[PhishGuard] Cloud failover also failed:', cloudErr.message);
+        console.error('[PhishGuard] Cloud failover also failed:', cloudErr.message);
       }
     }
   }
@@ -563,21 +411,22 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
 
   if (data.status === 'ignored') return;
 
-  // Retain Peak Video Threat across continuous playback on the same page URL
-  const existing = await chrome.storage.local.get([tabId.toString()]);
-  const old = existing[tabId.toString()];
-  if (old && old.url === tab.url && old.individual_risks?.video) {
-    const prevVideoRisk = old.individual_risks.video || 0;
-    const currentVideoRisk = data.individual_risks?.video || 0;
-    if (!liveVideoFrames || liveVideoFrames.length === 0 || prevVideoRisk > currentVideoRisk) {
-      if (!data.individual_risks) data.individual_risks = {};
-      data.individual_risks.video = Math.max(prevVideoRisk, currentVideoRisk);
-      if (old.final_risk_score > data.final_risk_score) {
-        data.final_risk_score = old.final_risk_score;
-        data.risk_level = old.risk_level;
-      }
-      if (old.video_indicators && old.video_indicators.length > 0) {
-        data.video_indicators = Array.from(new Set([...old.video_indicators, ...(data.video_indicators || [])]));
+  // Retain Peak Video Threat across continuous playback throughout the video
+  if (liveVideoFrames && liveVideoFrames.length > 0) {
+    const existing = await chrome.storage.local.get([tabId.toString()]);
+    const old = existing[tabId.toString()];
+    if (old && old.individual_risks?.video) {
+      const prevVideoRisk = old.individual_risks.video || 0;
+      const currentVideoRisk = data.individual_risks?.video || 0;
+      if (prevVideoRisk > currentVideoRisk) {
+        data.individual_risks.video = prevVideoRisk;
+        if (old.final_risk_score > data.final_risk_score) {
+          data.final_risk_score = old.final_risk_score;
+          data.risk_level = old.risk_level;
+        }
+        if (old.video_indicators && old.video_indicators.length > 0) {
+          data.video_indicators = Array.from(new Set([...old.video_indicators, ...(data.video_indicators || [])]));
+        }
       }
     }
   }
@@ -725,21 +574,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   // ── AUTOMATIC LIVE AUDIO PLAYBACK SCAN ────────────────────────
   if (request.action === 'audioPlaybackSnippet' && request.audio_base64 && sender.tab?.id) {
-    sendResponse({ received: true });
     const tabId = sender.tab.id;
     activeTabAudioSnippets[tabId] = request.audio_base64;
     (async () => {
       chrome.tabs.get(tabId, async (tab) => {
-        if (chrome.runtime.lastError || !tab || !tab.url) return;
-        await analyzeTab(tab.id, tab, null, null, request.audio_base64);
+        if (!chrome.runtime.lastError && tab && tab.url) {
+          await analyzeTab(tab.id, tab, null, null, request.audio_base64);
+        }
       });
     })();
-    return false;
+    return true;
   }
 
   // ── AUTOMATIC LIVE VIDEO PLAYBACK SCAN ────────────────────────
   if (request.action === 'videoPlaybackStarted' && sender.tab?.id) {
-    sendResponse({ received: true });
     const tabId = sender.tab.id;
     const windowId = sender.tab.windowId;
     (async () => {
@@ -763,7 +611,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         console.debug('[PhishGuard] Live video capture note:', err.message);
       }
     })();
-    return false;
+    return true;
   }
 });
 
@@ -789,7 +637,6 @@ async function appendHistory(entry) {
 
 // ── CLEANUP ───────────────────────────────────────────────────
 chrome.tabs.onRemoved.addListener((tabId) => {
-  delete activeTabAudioSnippets[tabId];
   try {
     chrome.storage.local.remove(tabId.toString(), () => {
       void chrome.runtime.lastError;

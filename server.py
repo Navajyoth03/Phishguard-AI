@@ -1029,7 +1029,7 @@ def analyze_audio(url: str, text: str, dom_features: dict = None, audio_bytes: b
                 feat_vec = np.array([
                     1.0,  # has_audio
                     0.0,
-                    1.0 if spec.get('vocoder_comb_detected', spec.get('vocoder_cutoff_detected', False)) else 0.0,
+                    1.0 if spec['vocoder_cutoff_detected'] else 0.0,
                     1.0 if rep['is_deepfake'] else 0.0,
                     1.0,  # has_web_audio
                     min(float(pitch['jitter_pct']) / 2.5, 1.0),
@@ -1043,9 +1043,6 @@ def analyze_audio(url: str, text: str, dom_features: dict = None, audio_bytes: b
 
                 emb = np.dot(feat_vec, W_AUD)
                 emb = emb / (np.linalg.norm(emb) + 1e-8)
-
-                if not rep['is_deepfake'] and is_legit:
-                    risk = min(risk, 0.08)
 
                 print(f"  [Live Audio Forensics] Analyzed {rep['duration_seconds']}s audio -> Deepfake Risk: {risk:.1%}")
                 return {
@@ -1161,10 +1158,7 @@ def analyze_video(url: str, text: str, dom_features: dict = None, video_frames: 
             import test_video
 
             decoded_frames = []
-            rgb_frames = []
-            raw_frames = video_frames[:10]
-            cloud_indices = {0, len(raw_frames) // 2, len(raw_frames) - 1}
-            for idx_f, b64 in enumerate(raw_frames):
+            for b64 in video_frames[:10]:
                 img_data = base64.b64decode(b64)
                 im = Image.open(io.BytesIO(img_data))
                 
@@ -1184,84 +1178,13 @@ def analyze_video(url: str, text: str, dom_features: dict = None, video_frames: 
                     y2 = max(y1 + 10, min(im.height, y1 + h))
                     im = im.crop((x1, y1, x2, y2))
 
-                if idx_f in cloud_indices:
-                    rgb_copy = im.convert('RGB')
-                    rgb_copy.thumbnail((512, 512), Image.Resampling.BILINEAR)
-                    rgb_frames.append(rgb_copy)
-
                 im = im.convert('L').resize((320, 240))
                 decoded_frames.append(np.array(im, dtype=np.float64))
 
             cv_res = test_video.analyze_numpy_frames(decoded_frames)
-            risk = float(cv_res['risk_score'])
-            flags = list(cv_res['flags'])
+            risk = cv_res['risk_score']
+            flags = cv_res['flags']
             metrics = cv_res['metrics']
-            is_deepfake_final = bool(cv_res.get('is_deepfake'))
-
-            # Optional Multi-Frame AI/Deepfake Vision Forensics (when GEMINI_API_KEY or Sightengine is configured)
-            api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-            if api_key and rgb_frames:
-                try:
-                    parts = [{
-                        "text": (
-                            "Analyze these sequential video frames as a digital forensics expert and classify into ONE category:\n"
-                            '- "real": Authentic camera footage, human speaker, vlog, screen recording, or edited real clips.\n'
-                            '- "deepfake": Face-swap or AI lip-sync manipulation (warped mouth/jaw boundary, mismatched skin blur, unnatural teeth/blink).\n'
-                            '- "ai_generated": Fully synthetic AI video (Sora, Veo, Kling, Runway, HeyGen/D-ID avatar, AI watermark, surreal morphing/plastic skin).\n'
-                            'Reply ONLY JSON: {"category": "real"|"deepfake"|"ai_generated", "confidence": 0.0-1.0, "reason": "short sentence"}'
-                        )
-                    }]
-                    for rf in rgb_frames[:3]:
-                        vbuf = io.BytesIO()
-                        rf.save(vbuf, format='JPEG', quality=85)
-                        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(vbuf.getvalue()).decode('ascii')}})
-                    g_payload = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.1, "maxOutputTokens": 200}}
-                    for mname in ("gemini-2.5-flash", "gemini-2.0-flash"):
-                        gr = requests.post(
-                            f"https://generativelanguage.googleapis.com/v1beta/models/{mname}:generateContent?key={api_key}",
-                            json=g_payload, timeout=8
-                        )
-                        if gr.status_code == 200:
-                            cands = gr.json().get("candidates") or []
-                            gparts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
-                            graw = (gparts[0].get("text") or "").strip() if gparts else ""
-                            s_i, e_i = graw.find('{'), graw.rfind('}')
-                            if s_i != -1 and e_i > s_i:
-                                gj = json.loads(graw[s_i:e_i + 1])
-                                g_conf = float(gj.get('confidence', 0.0))
-                                g_cat = str(gj.get('category', '')).strip().lower()
-                                if g_cat in ('deepfake', 'ai_generated') and g_conf >= 0.70:
-                                    is_deepfake_final = True
-                                    risk = max(risk, min(0.95, 0.60 + 0.35 * g_conf))
-                                    if gj.get('reason'):
-                                        flags.insert(0, f"AI Video Vision ({g_cat.replace('_', ' ').upper()}): {str(gj['reason'])[:140]}")
-                            break
-                except Exception:
-                    pass
-
-            se_user = os.environ.get("SIGHTENGINE_API_USER", "").strip()
-            se_secret = os.environ.get("SIGHTENGINE_API_SECRET", "").strip()
-            if not is_deepfake_final and se_user and se_secret and rgb_frames:
-                try:
-                    sbuf = io.BytesIO()
-                    rgb_frames[len(rgb_frames) // 2].save(sbuf, format='JPEG', quality=88)
-                    sr_res = requests.post(
-                        "https://api.sightengine.com/1.0/check.json",
-                        data={"models": "genai", "api_user": se_user, "api_secret": se_secret},
-                        files={"media": ("frame.jpg", sbuf.getvalue(), "image/jpeg")},
-                        timeout=8
-                    )
-                    if sr_res.status_code == 200:
-                        ai_prob = float((sr_res.json().get("type") or {}).get("ai_generated", 0.0))
-                        if ai_prob >= 0.70:
-                            is_deepfake_final = True
-                            risk = max(risk, min(0.96, 0.55 + 0.42 * ai_prob))
-                            flags.insert(0, f"GenAI Frame Classifier: {ai_prob * 100:.0f}% synthetic AI generation probability.")
-                except Exception:
-                    pass
-
-            if not is_deepfake_final and is_legit:
-                risk = min(risk, 0.12)
 
             feat_vec = np.array([
                 float(metrics.get('warping_ratio', 1.0)),
@@ -1269,7 +1192,7 @@ def analyze_video(url: str, text: str, dom_features: dict = None, video_frames: 
                 float(metrics.get('fft_ratio', 0.05)),
                 float(metrics.get('avg_sharpness', 500.0)) / 1000.0,
                 float(metrics.get('avg_jitter', 10.0)) / 20.0,
-                1.0 if is_deepfake_final else 0.0,
+                1.0 if cv_res.get('is_deepfake') else 0.0,
                 1.0 if flags else 0.0,
                 1.0 if is_legit else 0.0
             ], dtype=np.float64)
@@ -1284,7 +1207,7 @@ def analyze_video(url: str, text: str, dom_features: dict = None, video_frames: 
                 'embedding': emb,
                 'indicators': flags if flags else ["Authentic camera optics confirmed"],
                 'method': 'cv_live',
-                'is_deepfake': is_deepfake_final,
+                'is_deepfake': cv_res['is_deepfake'],
                 'metrics': metrics
             }
         except Exception as e:
@@ -1576,7 +1499,7 @@ def analyze():
         active_modalities['text'] = t_res
     if dom_features.get('has_video') or vid_res.get('risk_score', 0) > 0.25 or (video_frames and len(video_frames) >= 2):
         active_modalities['video'] = vid_res
-    if dom_features.get('has_audio') or aud_res.get('risk_score', 0) > 0.35 or audio_bytes is not None:
+    if dom_features.get('has_audio') or aud_res.get('risk_score', 0) > 0.35:
         active_modalities['audio'] = aud_res
     if dom_features.get('num_images', 0) > 0 or img_res.get('risk_score', 0) > 0.20:
         active_modalities['image'] = img_res
@@ -1664,7 +1587,6 @@ def analyze_image_file():
 
     t0 = time.time()
     img = None
-    raw_bytes = None
     filename = "uploaded_image.png"
 
     try:
@@ -1673,8 +1595,7 @@ def analyze_image_file():
             file_obj = request.files.get('image') or request.files.get('file')
             if file_obj and file_obj.filename:
                 filename = file_obj.filename
-                raw_bytes = file_obj.read()
-                img = Image.open(io.BytesIO(raw_bytes))
+                img = Image.open(file_obj.stream)
 
         # 2. JSON Payload
         elif request.is_json or request.data:
@@ -1693,38 +1614,22 @@ def analyze_image_file():
             elif data.get('image_url') or data.get('url'):
                 target_url = data.get('image_url') or data.get('url')
                 filename = os.path.basename(urlparse(target_url).path) or "web_image.jpg"
-                if target_url.startswith('data:image/svg'):
-                    return jsonify({"error": "SVG vector images are not supported for raster forensics.", "success": False}), 400
-                if target_url.startswith('data:image') and ',' in target_url:
+                if target_url.startswith('data:image'):
                     b64_str = target_url.split(',', 1)[1]
                     raw_bytes = base64.b64decode(b64_str)
                     img = Image.open(io.BytesIO(raw_bytes))
-                elif target_url.startswith(('http://', 'https://')):
-                    parsed = urlparse(target_url)
-                    headers = {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-                        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-                        'Referer': f"{parsed.scheme}://{parsed.netloc}/"
-                    }
+                else:
+                    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PhishGuard-Forensics/3.0'}
                     resp = requests.get(target_url, headers=headers, timeout=12)
-                    if resp.status_code in (403, 406):
-                        headers['Referer'] = 'https://www.google.com/'
-                        resp = requests.get(target_url, headers=headers, timeout=12)
                     if resp.status_code == 200:
-                        raw_bytes = resp.content
-                        try:
-                            img = Image.open(io.BytesIO(raw_bytes))
-                        except Exception:
-                            return jsonify({"error": f"Unsupported image format from source ({resp.headers.get('content-type', 'unknown')})", "success": False}), 400
+                        img = Image.open(io.BytesIO(resp.content))
                     else:
                         return jsonify({"error": f"Failed to download image (HTTP {resp.status_code})", "success": False}), 400
-                else:
-                    return jsonify({"error": "Unsupported image URL scheme (reload extension to inspect browser-cached images).", "success": False}), 400
 
         if img is None:
             return jsonify({"error": "No image file, base64 payload, or image URL provided.", "success": False}), 400
 
-        res = image_forensics.analyze_image_forensics(img, filename=filename, raw_bytes=raw_bytes)
+        res = image_forensics.analyze_image_forensics(img, filename=filename)
         res['latency_ms'] = round((time.time() - t0) * 1000, 1)
         res['success'] = True
         return jsonify(res)

@@ -93,151 +93,113 @@ def laplacian_var(img):
     return float(lap.var())
 
 def analyze_numpy_frames(frames):
-    """
-    Analyzes a list of decoded grayscale numpy frames (e.g. live browser Q=50 tab capture
-    or CLI video frames) without falsely flagging steady-focus cameras, moving talking heads
-    against a static wall, or UI/lecture slides.
-    """
+    """Analyzes a list of decoded grayscale numpy frames directly."""
     if not frames or len(frames) < 2:
-        return {'risk_score': 0.12, 'is_deepfake': False, 'flags': [], 'metrics': {}}
+        return {'risk_score': 0.15, 'is_deepfake': False, 'flags': [], 'metrics': {}}
 
     H, W = frames[0].shape
     cy1, cy2 = int(H * 0.20), int(H * 0.80)
     cx1, cx2 = int(W * 0.25), int(W * 0.75)
-    # Inner face core strictly inside central face region (avoids mask borders & hairlines)
-    iy1, iy2 = int(H * 0.38), int(H * 0.62)
-    ix1, ix2 = int(W * 0.40), int(W * 0.60)
 
     laplacian_vars = []
-    face_laps = []
-    inner_laps = []
-    bg_med_laps = []
+    contrasts = []
     frame_diffs = []
     face_diffs = []
     bg_diffs = []
-    fft_faces = []
-    fft_bgs = []
+    fft_ratios = []
     prev_frame = None
-
-    def _fft_ratio(patch):
-        if patch.shape[0] < 24 or patch.shape[1] < 24:
-            return 0.05
-        zm = patch - np.mean(patch)
-        mag = np.abs(np.fft.fftshift(np.fft.fft2(zm)))
-        mh, mw = mag.shape
-        low = np.mean(mag[mh // 2 - 6:mh // 2 + 6, mw // 2 - 6:mw // 2 + 6])
-        hi = (np.sum(mag) - np.sum(mag[mh // 2 - 12:mh // 2 + 12, mw // 2 - 12:mw // 2 + 12])) / max(mh * mw - 24 * 24, 1)
-        return float(hi / max(low, 1.0))
 
     for frame in frames:
         l_var = laplacian_var(frame)
         laplacian_vars.append(l_var)
+        contrasts.append(float(np.std(frame)))
 
         face_patch = frame[cy1:cy2, cx1:cx2]
-        inner_patch = frame[iy1:iy2, ix1:ix2]
-        face_laps.append(laplacian_var(face_patch))
-        inner_laps.append(laplacian_var(inner_patch))
 
-        # Median 32x32 block Laplacian across surround ignores sparse crisp slide/overlay text bars
-        bg_blocks = []
-        for r in range(0, H - 31, 32):
-            for c in range(0, W - 31, 32):
-                if (r + 32 <= cy1 or r >= cy2) or (c + 32 <= cx1 or c >= cx2):
-                    bg_blocks.append(laplacian_var(frame[r:r + 32, c:c + 32]))
-        bg_med_laps.append(float(np.median(bg_blocks)) if bg_blocks else l_var)
-
-        fft_faces.append(_fft_ratio(face_patch))
-        fft_bgs.append(_fft_ratio(frame[:max(24, cy1 + 16), :max(24, cx1 + 16)]))
+        fft = np.fft.fftshift(np.fft.fft2(face_patch))
+        mag = np.abs(fft)
+        mh, mw = mag.shape
+        low_energy = np.mean(mag[mh//2-8:mh//2+8, mw//2-8:mw//2+8])
+        high_energy = (np.sum(mag) - np.sum(mag[mh//2-16:mh//2+16, mw//2-16:mw//2+16])) / (mh*mw - 32*32)
+        fft_ratios.append(high_energy / max(low_energy, 1.0))
 
         if prev_frame is not None:
             full_diff = np.abs(frame - prev_frame)
             frame_diffs.append(float(np.mean(full_diff)))
-            face_diffs.append(float(np.mean(full_diff[cy1:cy2, cx1:cx2])))
+
+            f_diff = np.mean(full_diff[cy1:cy2, cx1:cx2])
+            face_diffs.append(float(f_diff))
 
             bg_mask = np.ones((H, W), dtype=bool)
             bg_mask[cy1:cy2, cx1:cx2] = False
-            bg_diffs.append(float(np.mean(full_diff[bg_mask])))
+            b_diff = np.mean(full_diff[bg_mask])
+            bg_diffs.append(float(b_diff))
 
         prev_frame = frame
 
     avg_sharpness = float(np.mean(laplacian_vars))
     std_sharpness = float(np.std(laplacian_vars))
-    sharpness_cv = float(std_sharpness / max(avg_sharpness, 1.0))
     avg_jitter = float(np.mean(frame_diffs)) if frame_diffs else 0.0
     mean_face_diff = float(np.mean(face_diffs)) if face_diffs else 0.0
     mean_bg_diff = float(np.mean(bg_diffs)) if bg_diffs else 0.0
-    warping_ratio = float(mean_face_diff / max(mean_bg_diff, 0.4))
+    mean_fft_ratio = float(np.mean(fft_ratios))
+    sharpness_cv = (std_sharpness / max(avg_sharpness, 1.0))
 
-    avg_face_lap = float(np.mean(face_laps))
-    avg_inner_lap = float(np.mean(inner_laps))
-    avg_bg_med_lap = float(np.mean(bg_med_laps))
-    face_lap_cv = float(np.std(face_laps) / max(avg_face_lap, 2.0))
-    bg_lap_cv = float(np.std(bg_med_laps) / max(avg_bg_med_lap, 2.0))
-    flicker_ratio = float(face_lap_cv / max(bg_lap_cv, 0.05))
-    blur_deficit = float(avg_bg_med_lap / max(avg_inner_lap, 1.0))
-    seam_ratio = float(avg_face_lap / max(avg_inner_lap, 0.5))
+    warping_ratio = mean_face_diff / max(mean_bg_diff, 0.4)
 
-    mean_fft_ratio = float(np.mean(fft_faces))
-    mean_fft_bg = float(np.mean(fft_bgs))
-    fft_face_bg = float(mean_fft_ratio / max(mean_fft_bg, 0.005))
-
-    risk_score = 0.08
+    risk_score = 0.15
     flags = []
 
-    # 1. Temporal Face-Region Sharpness Flicker (deepfake / GAN face-swap instability)
-    if face_lap_cv >= 0.30 and flicker_ratio >= 3.2 and avg_face_lap >= 8.0:
-        flags.append(
-            f"Temporal face rendering flicker (Face CV={face_lap_cv:.2f}, {flicker_ratio:.1f}x background stability): "
-            f"Synthetic face edges oscillate frame-to-frame independently of scene."
-        )
-        risk_score += 0.45
+    # ── COMPOSITE FORENSIC SCORING ──
+    risk_score = 0.15
+    flags = []
 
-    # 2. Inner-Face Autoencoder Blur Deficit (blurry Wav2Lip/FaceSwap core inside crisp textured scene)
-    if (
-        blur_deficit >= 5.5
-        and avg_bg_med_lap >= 20.0
-        and avg_inner_lap <= 15.0
-        and mean_face_diff > 0.25
-        and (seam_ratio >= 5.0 or blur_deficit >= 10.0)
-    ):
-        flags.append(
-            f"Autoencoder face blur deficit ({blur_deficit:.1f}x softer than textured surround, seam {seam_ratio:.1f}x): "
-            f"Consistent with low-resolution face-swap / lip-sync blending."
-        )
-        risk_score += 0.42
-
-    # 3. Corroborated Boundary Warping (requires inner blur or temporal flicker; never triggers on normal talking heads)
-    if warping_ratio > 2.5 and mean_face_diff > 1.5 and (face_lap_cv >= 0.24 or (blur_deficit >= 4.5 and avg_inner_lap <= 18.0)):
-        flags.append(
-            f"Corroborated face-swap boundary warping ({warping_ratio:.1f}x motion ratio): "
-            f"Localized synthetic motion decouples from background optics."
-        )
+    # 1. OPTICAL SHUTTER DYNAMICS
+    if sharpness_cv >= 0.35 and avg_jitter > 10.0:
+        risk_score -= 0.20
+    elif sharpness_cv < 0.28 and avg_jitter > 6.0:
+        flags.append(f"Synthetic temporal rendering: Motion lacking natural optical shutter blur (CV={sharpness_cv:.2f} < 0.28)")
         risk_score += 0.35
 
-    if len(flags) >= 2:
-        risk_score = max(risk_score, 0.84)
-    elif len(flags) == 1:
-        risk_score = max(risk_score, 0.68)
-    else:
-        risk_score = min(risk_score, 0.12)
+    # 2. LOCALIZED FACIAL WARPING RATIO
+    if warping_ratio > 1.45 and mean_face_diff > 1.5:
+        flags.append(f"Localized facial warping on background (Face/Background motion ratio: {warping_ratio:.2f}x > 1.45x)")
+        risk_score += 0.35
+    elif warping_ratio > 1.65:
+        flags.append(f"Severe facial boundary warping detected (Motion ratio: {warping_ratio:.2f}x)")
+        risk_score += 0.40
 
-    risk_score = float(np.clip(risk_score, 0.06, 0.94))
+    # 3. SPECTRAL FFT SENSOR NOISE CHECK
+    if mean_fft_ratio < 0.040 and avg_sharpness > 450:
+        flags.append(f"Synthetic spectral deficit: Boundary edges lacking CMOS sensor noise (FFT: {mean_fft_ratio:.4f} < 0.040)")
+        risk_score += 0.35
+
+    # Multi-anomaly boost
+    if len(flags) >= 2:
+        risk_score = max(risk_score, 0.85)
+    elif len(flags) == 1:
+        risk_score = max(risk_score, 0.72)
+
+    # Clean authentic baseline: ONLY dampen when NO fake anomalies were flagged
+    if not flags:
+        if sharpness_cv >= 0.32 and warping_ratio <= 1.45:
+            risk_score = min(risk_score, 0.09)
+        else:
+            risk_score = min(risk_score, 0.18)
+
+    risk_score = float(np.clip(risk_score, 0.08, 0.94))
     is_deepfake = risk_score >= 0.50
 
     return {
-        'risk_score': round(risk_score, 3),
+        'risk_score': risk_score,
         'is_deepfake': is_deepfake,
         'flags': flags,
         'metrics': {
-            'warping_ratio': round(warping_ratio, 3),
-            'sharpness_cv': round(sharpness_cv, 3),
-            'face_lap_cv': round(face_lap_cv, 3),
-            'flicker_ratio': round(flicker_ratio, 2),
-            'blur_deficit': round(blur_deficit, 2),
-            'fft_ratio': round(mean_fft_ratio, 4),
-            'fft_face_bg': round(fft_face_bg, 2),
-            'avg_sharpness': round(avg_sharpness, 1),
-            'avg_jitter': round(avg_jitter, 2)
+            'warping_ratio': warping_ratio,
+            'sharpness_cv': sharpness_cv,
+            'fft_ratio': mean_fft_ratio,
+            'avg_sharpness': avg_sharpness,
+            'avg_jitter': avg_jitter
         }
     }
 
@@ -254,31 +216,60 @@ def run_forensic_analysis(video_path):
     if not frames or len(frames) < 3:
         return {"error": "Could not extract video frames. Check format."}
 
-    cv_res = analyze_numpy_frames(frames)
-    if "error" in cv_res:
-        return {"error": cv_res["error"]}
+    H, W = frames[0].shape
+    cy1, cy2 = int(H * 0.20), int(H * 0.80)
+    cx1, cx2 = int(W * 0.25), int(W * 0.75)
 
-    metrics = cv_res["metrics"]
-    warping_ratio = metrics["warping_ratio"]
-    sharpness_cv = metrics["sharpness_cv"]
-    avg_sharpness = metrics["avg_sharpness"]
-    avg_jitter = metrics["avg_jitter"]
-    mean_fft_ratio = metrics["fft_ratio"]
-    face_lap_cv = metrics["face_lap_cv"]
-    flicker_ratio = metrics["flicker_ratio"]
-    blur_deficit = metrics["blur_deficit"]
+    laplacian_vars = []
+    contrasts = []
+    frame_diffs = []
+    face_diffs = []
+    bg_diffs = []
+    fft_ratios = []
+    prev_frame = None
+
+    for frame in frames:
+        l_var = laplacian_var(frame)
+        laplacian_vars.append(l_var)
+        contrasts.append(float(np.std(frame)))
+
+        face_patch = frame[cy1:cy2, cx1:cx2]
+
+        fft = np.fft.fftshift(np.fft.fft2(face_patch))
+        mag = np.abs(fft)
+        mh, mw = mag.shape
+        low_energy = np.mean(mag[mh//2-8:mh//2+8, mw//2-8:mw//2+8])
+        high_energy = (np.sum(mag) - np.sum(mag[mh//2-16:mh//2+16, mw//2-16:mw//2+16])) / (mh*mw - 32*32)
+        fft_ratios.append(high_energy / max(low_energy, 1.0))
+
+        if prev_frame is not None:
+            full_diff = np.abs(frame - prev_frame)
+            frame_diffs.append(float(np.mean(full_diff)))
+
+            f_diff = np.mean(full_diff[cy1:cy2, cx1:cx2])
+            face_diffs.append(float(f_diff))
+
+            bg_mask = np.ones((H, W), dtype=bool)
+            bg_mask[cy1:cy2, cx1:cx2] = False
+            b_diff = np.mean(full_diff[bg_mask])
+            bg_diffs.append(float(b_diff))
+
+        prev_frame = frame
+
+    avg_sharpness = float(np.mean(laplacian_vars))
+    std_sharpness = float(np.std(laplacian_vars))
+    avg_jitter = float(np.mean(frame_diffs)) if frame_diffs else 0.0
+    mean_face_diff = float(np.mean(face_diffs)) if face_diffs else 0.0
+    mean_bg_diff = float(np.mean(bg_diffs)) if bg_diffs else 0.0
+    mean_fft_ratio = float(np.mean(fft_ratios))
+    sharpness_cv = (std_sharpness / max(avg_sharpness, 1.0))
+
+    warping_ratio = mean_face_diff / max(mean_bg_diff, 0.4)
 
     # ── COMPOSITE FORENSIC SCORING ──
-    risk_score = float(cv_res["risk_score"])
+    risk_score = 0.15
     evidence_fake = []
     evidence_real = []
-
-    for flag in cv_res["flags"]:
-        title, _, detail = flag.partition(": ")
-        evidence_fake.append({
-            "title": title,
-            "detail": detail or flag
-        })
 
     # 1. CONTAINER & SYNTHESIS PIPELINE FORENSICS (FFPROBE)
     try:
@@ -304,13 +295,13 @@ def run_forensic_analysis(video_path):
             })
             risk_score += 0.35
 
-        # Synthetic render color space (Full-range PC swing / yuvj420p) when paired with CV/name clues
-        if ('pc' in color_range or pix_fmt == 'yuvj420p') and (evidence_fake or any(k in base_name for k in ('ai-', 'ai_', 'deepfake', 'synth', 'fake', 'face-swap', 'faceswap'))):
+        # Synthetic render color space (Full-range PC swing / yuvj420p)
+        if 'pc' in color_range or pix_fmt == 'yuvj420p':
             evidence_fake.append({
                 "title": "Full-Range Digital Color Space (yuvj420p/PC swing)",
                 "detail": "Video renders in full-swing digital PC RGB color range instead of standard camera broadcast/HDTV range (BT.709/TV swing), typical of digital neural rendering engines."
             })
-            risk_score += 0.25
+            risk_score += 0.30
 
         # AI / Synthetic pipeline multiplexer tags
         is_synth_name = any(k in base_name for k in ('ai-', 'ai_', 'deepfake', 'synth', 'fake', 'face-swap', 'faceswap'))
@@ -319,25 +310,72 @@ def run_forensic_analysis(video_path):
                 "title": f"Synthetic Media Multiplexing Pipeline ({encoder})",
                 "detail": f"Video stream was encoded via a synthetic generation/rendering pipeline ({encoder}) with generative naming or anomalous stream parameters."
             })
-            risk_score += 0.20
-        elif not evidence_fake and a_codec in ('aac', 'opus'):
+            risk_score += 0.25
+        elif not evidence_fake and a_codec == 'aac':
             evidence_real.append({
-                "title": "Authentic Hardware/Stream Encoding Profile",
-                "detail": f"Stream metadata confirms standard media container (pix_fmt={pix_fmt}, audio={a_codec})."
+                "title": "Authentic Hardware Camera Encoding Profile",
+                "detail": f"Stream metadata confirms standard consumer hardware camera container (pix_fmt={pix_fmt}, audio={a_codec}, standard broadcast color matrix)."
             })
     except Exception:
         pass
 
-    if not evidence_fake:
+    # 2. OPTICAL SHUTTER DYNAMICS
+    if sharpness_cv >= 0.35 and avg_jitter > 10.0:
         evidence_real.append({
-            "title": "Stable Temporal Facial Coherence & Optics",
-            "detail": f"Face stability (CV={face_lap_cv:.2f}, flicker={flicker_ratio:.1f}x) and texture ratio (blur_deficit={blur_deficit:.2f}x) match authentic camera footage."
+            "title": "Authentic Optical Shutter Blur Confirmed",
+            "detail": f"When the camera/subject moves (Jitter={avg_jitter:.1f}), frame sharpness naturally fluctuates (CV={sharpness_cv:.2f}). This is conclusive physical proof of an optical camera sensor exposure, not digital synthesis."
         })
-        risk_score = min(risk_score, 0.14)
-    elif len(evidence_fake) >= 2:
-        risk_score = max(risk_score, 0.80)
+        risk_score -= 0.20
+    elif sharpness_cv < 0.28 and avg_jitter > 6.0:
+        evidence_fake.append({
+            "title": "Violation of Optical Shutter Physics (Synthetic Frame Rendering)",
+            "detail": f"The video displays movement (Jitter={avg_jitter:.1f}) while maintaining unnaturally flat, robotic sharpness across frames (CV={sharpness_cv:.2f} < 0.28). Real cameras physically blur moving frames; AI generators render each frame digitally without shutter physics."
+        })
+        risk_score += 0.35
 
-    risk_score = float(np.clip(risk_score, 0.06, 0.94))
+    # 3. LOCALIZED FACIAL WARPING RATIO
+    if warping_ratio > 1.45 and mean_face_diff > 1.5:
+        evidence_fake.append({
+            "title": "Localized Facial Warping on Static Background",
+            "detail": f"The facial region moves at {warping_ratio:.2f}x the rate of the surrounding background. In authentic human video, movement is distributed coherently (<1.45x). This disparity indicates an AI face-swap graft."
+        })
+        risk_score += 0.35
+    elif warping_ratio <= 1.45:
+        evidence_real.append({
+            "title": "Coherent Global Motion Distribution",
+            "detail": f"Movement between the subject and the background is distributed naturally ({warping_ratio:.2f}x ratio, normal talking head threshold <=1.45x)."
+        })
+
+    # 4. 2D-FFT SPECTRAL TEXTURE DEPTH
+    if mean_fft_ratio < 0.040 and avg_sharpness > 450:
+        evidence_fake.append({
+            "title": "Synthetic High-Frequency Spectral Deficit (2D-FFT)",
+            "detail": f"The video displays crisp boundary edges (Sharpness={avg_sharpness:.1f}) but is severely deficient in natural high-frequency CMOS sensor noise (FFT ratio={mean_fft_ratio:.4f} < 0.040). This is the mathematical signature of neural network autoencoders."
+        })
+        risk_score += 0.35
+    elif avg_sharpness < 600 and sharpness_cv >= 0.35:
+        evidence_real.append({
+            "title": "Natural Optical Focal Softness",
+            "detail": f"Edge softness (Sharpness={avg_sharpness:.1f}) is consistent with a real handheld camera lens in natural indoor lighting, accompanied by authentic shutter variance."
+        })
+    elif mean_fft_ratio > 0.050:
+        evidence_real.append({
+            "title": "Natural CMOS Sensor Grain Detected",
+            "detail": f"High-frequency 2D-FFT spectrum confirms authentic sensor noise (ratio={mean_fft_ratio:.4f})."
+        })
+
+    # Multi-anomaly boost
+    if len(evidence_fake) >= 2:
+        risk_score = max(risk_score, 0.78)
+
+    # Clean authentic baseline: ONLY dampen when NO fake anomalies were flagged
+    if not evidence_fake:
+        if sharpness_cv >= 0.32 and warping_ratio <= 1.45:
+            risk_score = min(risk_score, 0.08)
+        else:
+            risk_score = min(risk_score, 0.18)
+
+    risk_score = float(np.clip(risk_score, 0.08, 0.94))
     is_deepfake = risk_score >= 0.50
 
     return {
@@ -350,9 +388,6 @@ def run_forensic_analysis(video_path):
         "is_deepfake": is_deepfake,
         "warping_ratio": warping_ratio,
         "sharpness_cv": sharpness_cv,
-        "face_lap_cv": face_lap_cv,
-        "flicker_ratio": flicker_ratio,
-        "blur_deficit": blur_deficit,
         "avg_sharpness": avg_sharpness,
         "avg_jitter": avg_jitter,
         "fft_ratio": mean_fft_ratio,

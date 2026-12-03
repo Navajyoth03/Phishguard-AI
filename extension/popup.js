@@ -124,7 +124,6 @@ function setBackendMode(mode) {
     mode: mode,
     tabId: currentTabId
   }, (response) => {
-    if (chrome.runtime.lastError) return;
     if (response && response.backend) {
       updateBackendDisplay(response.backend);
     }
@@ -132,7 +131,6 @@ function setBackendMode(mode) {
     if (currentTabId) {
       setTimeout(() => {
         chrome.storage.local.get([currentTabId.toString()], (res) => {
-          if (chrome.runtime.lastError || !res) return;
           const tabData = res[currentTabId.toString()];
           if (tabData && !tabData.error) {
             renderAnalysis(tabData);
@@ -194,10 +192,6 @@ async function syncBackendStatus() {
 
   // 2. Fallback to background query if direct probe had issues
   chrome.runtime.sendMessage({ action: 'getBackendStatus' }, (backend) => {
-    if (chrome.runtime.lastError) {
-      updateBackendDisplay({ mode, active: isCloud ? 'cloud' : 'local', online: false });
-      return;
-    }
     if (backend) {
       updateBackendDisplay(backend);
     } else {
@@ -364,7 +358,7 @@ async function runSimulation(type) {
         return;
       } catch (cloudErr) {}
     }
-    console.warn('Simulation note:', err.message || err);
+    console.error('Simulation error:', err.message || err);
     setStatus('offline', 'Offline');
     renderOffline(err.message || String(err));
   }
@@ -671,28 +665,14 @@ async function handleImageFile(file) {
       const backend = await getActiveBackendUrl();
       const base64Data = e.target.result;
 
-      const reqBody = JSON.stringify({
-        image: base64Data,
-        filename: file.name || 'image.png'
-      });
-
-      let resp = await fetch(`${backend}/analyze_image_file`, {
+      const resp = await fetch(`${backend}/analyze_image_file`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: reqBody,
-        signal: AbortSignal.timeout(45000)
+        body: JSON.stringify({
+          image: base64Data,
+          filename: file.name || 'image.png'
+        })
       });
-
-      // Retry once if cloud container is waking up or deploying (HTTP 502/503)
-      if (resp.status === 502 || resp.status === 503) {
-        await new Promise(r => setTimeout(r, 3000));
-        resp = await fetch(`${backend}/analyze_image_file`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: reqBody,
-          signal: AbortSignal.timeout(45000)
-        });
-      }
 
       if (!resp.ok) {
         throw new Error(`Server returned HTTP ${resp.status}`);
