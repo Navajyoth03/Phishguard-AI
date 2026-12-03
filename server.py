@@ -1161,7 +1161,10 @@ def analyze_video(url: str, text: str, dom_features: dict = None, video_frames: 
             import test_video
 
             decoded_frames = []
-            for b64 in video_frames[:10]:
+            rgb_frames = []
+            raw_frames = video_frames[:10]
+            cloud_indices = {0, len(raw_frames) // 2, len(raw_frames) - 1}
+            for idx_f, b64 in enumerate(raw_frames):
                 img_data = base64.b64decode(b64)
                 im = Image.open(io.BytesIO(img_data))
                 
@@ -1181,6 +1184,11 @@ def analyze_video(url: str, text: str, dom_features: dict = None, video_frames: 
                     y2 = max(y1 + 10, min(im.height, y1 + h))
                     im = im.crop((x1, y1, x2, y2))
 
+                if idx_f in cloud_indices:
+                    rgb_copy = im.convert('RGB')
+                    rgb_copy.thumbnail((512, 512), Image.Resampling.BILINEAR)
+                    rgb_frames.append(rgb_copy)
+
                 im = im.convert('L').resize((320, 240))
                 decoded_frames.append(np.array(im, dtype=np.float64))
 
@@ -1188,7 +1196,71 @@ def analyze_video(url: str, text: str, dom_features: dict = None, video_frames: 
             risk = float(cv_res['risk_score'])
             flags = list(cv_res['flags'])
             metrics = cv_res['metrics']
-            if not cv_res.get('is_deepfake') and is_legit:
+            is_deepfake_final = bool(cv_res.get('is_deepfake'))
+
+            # Optional Multi-Frame AI/Deepfake Vision Forensics (when GEMINI_API_KEY or Sightengine is configured)
+            api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+            if api_key and rgb_frames:
+                try:
+                    parts = [{
+                        "text": (
+                            "Analyze these sequential video frames as a digital forensics expert and classify into ONE category:\n"
+                            '- "real": Authentic camera footage, human speaker, vlog, screen recording, or edited real clips.\n'
+                            '- "deepfake": Face-swap or AI lip-sync manipulation (warped mouth/jaw boundary, mismatched skin blur, unnatural teeth/blink).\n'
+                            '- "ai_generated": Fully synthetic AI video (Sora, Veo, Kling, Runway, HeyGen/D-ID avatar, AI watermark, surreal morphing/plastic skin).\n'
+                            'Reply ONLY JSON: {"category": "real"|"deepfake"|"ai_generated", "confidence": 0.0-1.0, "reason": "short sentence"}'
+                        )
+                    }]
+                    for rf in rgb_frames[:3]:
+                        vbuf = io.BytesIO()
+                        rf.save(vbuf, format='JPEG', quality=85)
+                        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(vbuf.getvalue()).decode('ascii')}})
+                    g_payload = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.1, "maxOutputTokens": 200}}
+                    for mname in ("gemini-2.5-flash", "gemini-2.0-flash"):
+                        gr = requests.post(
+                            f"https://generativelanguage.googleapis.com/v1beta/models/{mname}:generateContent?key={api_key}",
+                            json=g_payload, timeout=8
+                        )
+                        if gr.status_code == 200:
+                            cands = gr.json().get("candidates") or []
+                            gparts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+                            graw = (gparts[0].get("text") or "").strip() if gparts else ""
+                            s_i, e_i = graw.find('{'), graw.rfind('}')
+                            if s_i != -1 and e_i > s_i:
+                                gj = json.loads(graw[s_i:e_i + 1])
+                                g_conf = float(gj.get('confidence', 0.0))
+                                g_cat = str(gj.get('category', '')).strip().lower()
+                                if g_cat in ('deepfake', 'ai_generated') and g_conf >= 0.70:
+                                    is_deepfake_final = True
+                                    risk = max(risk, min(0.95, 0.60 + 0.35 * g_conf))
+                                    if gj.get('reason'):
+                                        flags.insert(0, f"AI Video Vision ({g_cat.replace('_', ' ').upper()}): {str(gj['reason'])[:140]}")
+                            break
+                except Exception:
+                    pass
+
+            se_user = os.environ.get("SIGHTENGINE_API_USER", "").strip()
+            se_secret = os.environ.get("SIGHTENGINE_API_SECRET", "").strip()
+            if not is_deepfake_final and se_user and se_secret and rgb_frames:
+                try:
+                    sbuf = io.BytesIO()
+                    rgb_frames[len(rgb_frames) // 2].save(sbuf, format='JPEG', quality=88)
+                    sr_res = requests.post(
+                        "https://api.sightengine.com/1.0/check.json",
+                        data={"models": "genai", "api_user": se_user, "api_secret": se_secret},
+                        files={"media": ("frame.jpg", sbuf.getvalue(), "image/jpeg")},
+                        timeout=8
+                    )
+                    if sr_res.status_code == 200:
+                        ai_prob = float((sr_res.json().get("type") or {}).get("ai_generated", 0.0))
+                        if ai_prob >= 0.70:
+                            is_deepfake_final = True
+                            risk = max(risk, min(0.96, 0.55 + 0.42 * ai_prob))
+                            flags.insert(0, f"GenAI Frame Classifier: {ai_prob * 100:.0f}% synthetic AI generation probability.")
+                except Exception:
+                    pass
+
+            if not is_deepfake_final and is_legit:
                 risk = min(risk, 0.12)
 
             feat_vec = np.array([
@@ -1197,7 +1269,7 @@ def analyze_video(url: str, text: str, dom_features: dict = None, video_frames: 
                 float(metrics.get('fft_ratio', 0.05)),
                 float(metrics.get('avg_sharpness', 500.0)) / 1000.0,
                 float(metrics.get('avg_jitter', 10.0)) / 20.0,
-                1.0 if cv_res.get('is_deepfake') else 0.0,
+                1.0 if is_deepfake_final else 0.0,
                 1.0 if flags else 0.0,
                 1.0 if is_legit else 0.0
             ], dtype=np.float64)
@@ -1212,7 +1284,7 @@ def analyze_video(url: str, text: str, dom_features: dict = None, video_frames: 
                 'embedding': emb,
                 'indicators': flags if flags else ["Authentic camera optics confirmed"],
                 'method': 'cv_live',
-                'is_deepfake': cv_res['is_deepfake'],
+                'is_deepfake': is_deepfake_final,
                 'metrics': metrics
             }
         except Exception as e:
