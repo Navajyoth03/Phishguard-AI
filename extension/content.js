@@ -108,7 +108,7 @@
     }
   }, true);
 
-  // ── IN-PAGE FLOATING FORENSICS HUD ─────────────────────────────
+  // IN-PAGE FLOATING FORENSICS HUD
   function getOrCreateHUD() {
     let hud = document.getElementById('phishguard-forensics-hud');
     if (!hud) {
@@ -119,30 +119,24 @@
         bottom: 24px;
         right: 24px;
         z-index: 2147483647;
-        width: 360px;
+        width: 350px;
         max-width: calc(100vw - 48px);
-        background: #0B1120;
+        background: #0F172A;
         color: #F8FAFC;
-        border: 1px solid rgba(255, 255, 255, 0.15);
-        border-radius: 14px;
-        box-shadow: 0 20px 35px -10px rgba(0, 0, 0, 0.8), 0 0 20px rgba(56, 189, 248, 0.15);
-        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+        border: 1px solid #334155;
+        border-radius: 6px;
+        box-shadow: 0 10px 24px rgba(0, 0, 0, 0.55);
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         font-size: 13px;
         line-height: 1.5;
         overflow: hidden;
-        animation: pgSlideUp 0.3s cubic-bezier(0.16, 1, 0.3, 1);
-        transition: opacity 0.25s ease;
+        transition: opacity 0.15s ease;
       `;
 
-      // Add CSS keyframe animation
       if (!document.getElementById('phishguard-hud-styles')) {
         const style = document.createElement('style');
         style.id = 'phishguard-hud-styles';
         style.textContent = `
-          @keyframes pgSlideUp {
-            from { opacity: 0; transform: translateY(20px) scale(0.96); }
-            to { opacity: 1; transform: translateY(0) scale(1); }
-          }
           @keyframes pgSpin {
             to { transform: rotate(360deg); }
           }
@@ -164,12 +158,12 @@
       if (msg.status === 'loading') {
         hud.innerHTML = `
           <div style="padding: 14px 16px; display: flex; align-items: center; gap: 12px;">
-            <div style="width: 22px; height: 22px; border: 3px solid rgba(56, 189, 248, 0.2); border-top-color: #38BDF8; border-radius: 50%; animation: pgSpin 0.8s linear infinite; flex-shrink: 0;"></div>
+            <div style="width: 20px; height: 20px; border: 2px solid #334155; border-top-color: #38BDF8; border-radius: 50%; animation: pgSpin 0.8s linear infinite; flex-shrink: 0;"></div>
             <div style="flex: 1;">
-              <div style="font-weight: 700; color: #38BDF8; font-size: 13px;">🛡️ Inspecting Image Forensics</div>
-              <div style="font-size: 11px; color: #94A3B8; margin-top: 2px;">Computing ELA compression & 2D-FFT noise...</div>
+              <div style="font-weight: 700; color: #38BDF8; font-size: 13px;">Inspecting Image</div>
+              <div style="font-size: 11px; color: #94A3B8; margin-top: 2px;">Computing ELA compression and 2D-FFT metrics...</div>
             </div>
-            <button id="pg-hud-close" style="background:none; border:none; color:#64748B; font-size:16px; cursor:pointer; padding:4px;">✕</button>
+            <button id="pg-hud-close" style="background:none; border:none; color:#94A3B8; font-size:12px; font-weight:600; cursor:pointer; padding:4px;">Close</button>
           </div>
         `;
       } else if (msg.status === 'done' && msg.data) {
@@ -177,44 +171,42 @@
         const pct = Math.round((data.risk_score || 0) * 100);
         const isTampered = data.is_tampered;
         const color = isTampered ? '#EF4444' : '#10B981';
-        const bgBadge = isTampered ? 'rgba(239, 68, 68, 0.15)' : 'rgba(16, 185, 129, 0.15)';
-        const icon = isTampered ? '⚠️' : '✅';
-        const verdict = data.verdict || (isTampered ? 'TAMPERED / AI' : 'AUTHENTIC IMAGE');
+        const bgBadge = isTampered ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.14)';
+        const verdict = data.verdict || (isTampered ? 'TAMPERED / SYNTHETIC' : 'AUTHENTIC IMAGE');
 
         const indicators = data.indicators || [];
-        const topIndicator = indicators.length > 0 ? indicators[0] : (isTampered ? 'Manipulated image elements detected.' : 'Uniform sensor noise & authentic compression verified.');
+        const topIndicator = indicators.length > 0 ? indicators[0] : (isTampered ? 'Manipulated image elements detected.' : 'Uniform sensor noise and authentic compression verified.');
 
         hud.innerHTML = `
-          <div style="padding: 12px 14px; background: rgba(255,255,255,0.03); border-bottom: 1px solid rgba(255,255,255,0.08); display: flex; justify-content: space-between; align-items: center;">
-            <div style="display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 12px;">
-              <span>🛡️ PhishGuard Image Inspector</span>
+          <div style="padding: 10px 14px; background: #111827; border-bottom: 1px solid #1E293B; display: flex; justify-content: space-between; align-items: center;">
+            <div style="font-weight: 700; font-size: 12px; color: #F1F5F9;">
+              PhishGuard Image Inspector
             </div>
-            <button id="pg-hud-close" style="background:none; border:none; color:#94A3B8; font-size:14px; cursor:pointer; padding:2px;">✕</button>
+            <button id="pg-hud-close" style="background:none; border:none; color:#94A3B8; font-size:12px; font-weight:600; cursor:pointer; padding:2px;">Close</button>
           </div>
-          <div style="padding: 14px 16px;">
+          <div style="padding: 12px 14px;">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-              <span style="background: ${bgBadge}; color: ${color}; border: 1px solid ${color}40; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 800; letter-spacing: 0.5px;">
-                ${icon} ${verdict}
+              <span style="background: ${bgBadge}; color: ${color}; border: 1px solid ${color}55; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.4px;">
+                ${verdict}
               </span>
-              <span style="font-size: 14px; font-weight: 800; color: ${color};">${pct}% RISK</span>
+              <span style="font-size: 13px; font-weight: 700; color: ${color};">${pct}% RISK</span>
             </div>
-            <div style="font-size: 11px; color: #CBD5E1; line-height: 1.4; background: rgba(0,0,0,0.25); padding: 8px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.05); margin-bottom: 10px;">
+            <div style="font-size: 11px; color: #CBD5E1; line-height: 1.4; background: #0B0F17; padding: 8px 10px; border-radius: 4px; border: 1px solid #1E293B; margin-bottom: 8px;">
               ${topIndicator}
             </div>
             <div style="font-size: 10px; color: #94A3B8; text-align: right;">
-              Click PhishGuard icon in toolbar for full ELA heatmap
+              Open the PhishGuard popup to view the ELA heatmap
             </div>
           </div>
         `;
       } else if (msg.status === 'error') {
         hud.innerHTML = `
           <div style="padding: 14px 16px; display: flex; align-items: center; gap: 12px;">
-            <div style="font-size: 20px;">⚠️</div>
             <div style="flex: 1;">
               <div style="font-weight: 700; color: #F59E0B; font-size: 13px;">Inspection Notice</div>
               <div style="font-size: 11px; color: #CBD5E1; margin-top: 2px;">${msg.message || 'Could not analyze image.'}</div>
             </div>
-            <button id="pg-hud-close" style="background:none; border:none; color:#64748B; font-size:16px; cursor:pointer; padding:4px;">✕</button>
+            <button id="pg-hud-close" style="background:none; border:none; color:#94A3B8; font-size:12px; font-weight:600; cursor:pointer; padding:4px;">Close</button>
           </div>
         `;
       }
@@ -223,16 +215,15 @@
       if (closeBtn) {
         closeBtn.onclick = () => {
           hud.style.opacity = '0';
-          setTimeout(() => { hud.style.display = 'none'; }, 250);
+          setTimeout(() => { hud.style.display = 'none'; }, 150);
         };
       }
 
-      // Auto dismiss after 12 seconds
       if (msg.status !== 'loading') {
         setTimeout(() => {
           if (hud && hud.style.display !== 'none') {
             hud.style.opacity = '0';
-            setTimeout(() => { hud.style.display = 'none'; }, 250);
+            setTimeout(() => { hud.style.display = 'none'; }, 150);
           }
         }, 12000);
       }

@@ -4,19 +4,24 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>PhishGuard AI</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <title>PhishGuard</title>
+  <link rel="icon" type="image/png" sizes="48x48" href="icons/icon48.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="icons/icon16.png">
   <link rel="stylesheet" href="popup.css">
 </head>
 
 <body>
   <div class="app">
 
-    <!-- ── HEADER ─────────────────────────────────── -->
+    <!-- HEADER -->
     <header class="header">
       <div class="logo">
-        <div class="logo-shield">🛡️</div>
+        <div class="logo-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter">
+            <path d="M12 2L4 5.5v6c0 5.25 3.4 10.15 8 11.5 4.6-1.35 8-6.25 8-11.5v-6L12 2z"></path>
+            <path d="M9 12l2 2 4-4"></path>
+          </svg>
+        </div>
         <div class="logo-text">Phish<span class="logo-accent">Guard</span></div>
         <div class="logo-version">v3.0</div>
       </div>
@@ -26,109 +31,126 @@
       </div>
     </header>
 
-    <!-- ── DUAL-MODE SERVER BAR ────────────────────── -->
+    <!-- SERVER MODE BAR -->
     <div class="backend-bar">
       <div class="backend-modes">
         <span class="backend-label">MODE</span>
-        <div class="backend-pills">
-          <button class="backend-pill active" id="modeBtnAuto" data-mode="auto" title="Auto: Local (Fast) with instant Cloud failover">Auto</button>
-          <button class="backend-pill" id="modeBtnLocal" data-mode="local" title="Local: 127.0.0.1:5000 (Offline seminar demo)">Local</button>
-          <button class="backend-pill" id="modeBtnCloud" data-mode="cloud" title="Cloud: Render AWS live deployment">Cloud</button>
+        <div class="backend-segments">
+          <button class="backend-seg active" id="modeBtnAuto" data-mode="auto" title="Auto: Local server with Cloud fallback">Auto</button>
+          <button class="backend-seg" id="modeBtnLocal" data-mode="local" title="Local: 127.0.0.1:5000">Local</button>
+          <button class="backend-seg" id="modeBtnCloud" data-mode="cloud" title="Cloud: Remote HTTPS endpoint">Cloud</button>
         </div>
       </div>
-      <div class="backend-badge" id="backendBadge" title="Active Backend Target">
-        <span class="backend-dot" id="backendDot"></span>
-        <span class="backend-text" id="backendText">Detecting...</span>
+      <div class="backend-actions">
+        <div class="backend-badge" id="backendBadge" title="Active endpoint status">
+          <span class="backend-dot" id="backendDot"></span>
+          <span class="backend-text" id="backendText">Detecting...</span>
+        </div>
+        <button class="domain-toggle-btn" id="btnToggleDomain" title="Connect custom domain">Domain</button>
       </div>
     </div>
 
-    <!-- ── TABS ───────────────────────────────────── -->
+    <!-- CUSTOM DOMAIN DRAWER -->
+    <div class="domain-drawer" id="domainDrawer" style="display:none">
+      <div class="domain-drawer-header">
+        <span>Custom Backend Domain</span>
+        <span class="domain-saved-msg" id="domainSavedMsg"></span>
+      </div>
+      <div class="domain-input-row">
+        <input type="url" id="customCloudInput" class="domain-input" placeholder="https://api.yourdomain.com" spellcheck="false">
+        <button class="domain-save-btn" id="btnSaveDomain">Connect</button>
+        <button class="domain-reset-btn" id="btnResetDomain" title="Reset to default">Reset</button>
+      </div>
+    </div>
+
+    <!-- TABS -->
     <div class="tab-bar">
       <button class="tab-btn active" id="tabCurrent">
-        <span>⚡</span> Live Analysis
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+        </svg>
+        <span>Analysis</span>
       </button>
       <button class="tab-btn" id="tabHistory">
-        <span>📋</span> History
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"></circle>
+          <polyline points="12 7 12 12 15 14"></polyline>
+        </svg>
+        <span>History</span>
       </button>
       <button class="tab-btn" id="tabSim">
-        <span>🧪</span> Simulator
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <polygon points="5 3 19 12 5 21 5 3"></polygon>
+        </svg>
+        <span>Test Cases</span>
       </button>
       <button class="tab-btn" id="tabImage">
-        <span>🖼️</span> Image Inspector
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+          <circle cx="8.5" cy="8.5" r="1.5"></circle>
+          <polyline points="21 15 16 10 5 21"></polyline>
+        </svg>
+        <span>Image</span>
       </button>
     </div>
 
-    <!-- ══════════════════════════════════════════════
-       TAB 1: LIVE ANALYSIS
-  ══════════════════════════════════════════════════ -->
+    <!-- TAB 1: LIVE ANALYSIS -->
     <div id="panelCurrent" class="panel active">
 
-      <!-- URL Card -->
       <div class="url-card">
         <div class="url-card-header">
           <span class="url-card-label">CURRENT PAGE</span>
-          <span class="url-backend-tag" id="activeBackendTag">⚡ Local</span>
+          <span class="url-backend-tag" id="activeBackendTag">Local</span>
         </div>
         <div class="url-card-value" id="targetUrl">Loading...</div>
       </div>
 
-      <!-- Risk Gauge -->
       <div class="gauge-section">
         <div class="gauge-wrap">
           <svg viewBox="0 0 200 120" class="gauge-svg">
-            <!-- Gradient defs -->
             <defs>
               <linearGradient id="gaugeGrad" x1="0%" y1="0%" x2="100%" y2="0%">
                 <stop offset="0%" stop-color="#10B981" />
                 <stop offset="50%" stop-color="#F59E0B" />
                 <stop offset="100%" stop-color="#EF4444" />
               </linearGradient>
-              <filter id="glow">
-                <feGaussianBlur stdDeviation="3" result="coloredBlur" />
-                <feMerge>
-                  <feMergeNode in="coloredBlur" />
-                  <feMergeNode in="SourceGraphic" />
-                </feMerge>
-              </filter>
             </defs>
-            <!-- Track -->
-            <path d="M 20 100 A 80 80 0 0 1 180 100" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="16"
-              stroke-linecap="round" />
-            <!-- Fill -->
+            <path d="M 20 100 A 80 80 0 0 1 180 100" fill="none" stroke="#1E293B" stroke-width="14" stroke-linecap="butt" />
             <path id="gaugeFill" d="M 20 100 A 80 80 0 0 1 180 100" fill="none" stroke="url(#gaugeGrad)"
-              stroke-width="16" stroke-linecap="round" stroke-dasharray="251.3" stroke-dashoffset="251.3"
-              filter="url(#glow)" style="transition: stroke-dashoffset 1.4s cubic-bezier(0.34,1.56,0.64,1)" />
-            <!-- Score -->
-            <text id="gaugeScore" x="100" y="98" text-anchor="middle" font-family="Inter,sans-serif" font-size="28"
-              font-weight="800" fill="white">--%</text>
-            <text x="100" y="114" text-anchor="middle" font-family="Inter,sans-serif" font-size="9" font-weight="500"
-              fill="rgba(255,255,255,0.35)" letter-spacing="2">RISK SCORE</text>
+              stroke-width="14" stroke-linecap="butt" stroke-dasharray="251.3" stroke-dashoffset="251.3"
+              style="transition: stroke-dashoffset 0.25s ease" />
+            <text id="gaugeScore" x="100" y="96" text-anchor="middle" font-family="system-ui,sans-serif" font-size="28"
+              font-weight="700" fill="#F8FAFC">--%</text>
+            <text x="100" y="113" text-anchor="middle" font-family="system-ui,sans-serif" font-size="9" font-weight="600"
+              fill="#64748B" letter-spacing="1.8">RISK SCORE</text>
           </svg>
         </div>
 
-        <!-- Risk Level Badge -->
         <div class="risk-badge" id="riskBadge">
-          <span class="risk-icon" id="riskIcon">🔍</span>
+          <span class="risk-dot" id="riskIcon"></span>
           <span class="risk-label" id="riskLabel">ANALYZING</span>
         </div>
 
-        <!-- Action -->
-        <div class="risk-action" id="riskAction">Connecting to PhishGuard engine...</div>
+        <div class="risk-action" id="riskAction">Connecting to analysis engine...</div>
       </div>
 
-      <!-- Model Info (ML vs Rule badge) -->
       <div class="model-info-row" id="modelInfoRow" style="display:none">
         <div class="model-badge" id="urlMethodBadge">URL: --</div>
         <div class="model-badge" id="textMethodBadge">Text: --</div>
-        <div class="model-badge">Visual: Rule-based</div>
+        <div class="model-badge">Visual: Heuristic</div>
       </div>
 
-      <!-- Modality Breakdown -->
       <div class="breakdown-card">
-        <div class="card-title">Multi-Modal Analysis</div>
+        <div class="card-title">Signal Breakdown</div>
 
         <div class="modality-row">
-          <div class="mod-icon">🌐</div>
+          <div class="mod-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="9"></circle>
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <path d="M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18z"></path>
+            </svg>
+          </div>
           <div class="mod-body">
             <div class="mod-label">URL Structure</div>
             <div class="mod-bar-track">
@@ -139,7 +161,14 @@
         </div>
 
         <div class="modality-row">
-          <div class="mod-icon">📝</div>
+          <div class="mod-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              <polyline points="14 2 14 8 20 8"></polyline>
+              <line x1="8" y1="13" x2="16" y2="13"></line>
+              <line x1="8" y1="17" x2="13" y2="17"></line>
+            </svg>
+          </div>
           <div class="mod-body">
             <div class="mod-label">Text / NLP</div>
             <div class="mod-bar-track">
@@ -150,7 +179,13 @@
         </div>
 
         <div class="modality-row">
-          <div class="mod-icon">🖼️</div>
+          <div class="mod-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+              <line x1="3" y1="9" x2="21" y2="9"></line>
+              <line x1="9" y1="21" x2="9" y2="9"></line>
+            </svg>
+          </div>
           <div class="mod-body">
             <div class="mod-label">Visual Layout</div>
             <div class="mod-bar-track">
@@ -161,7 +196,13 @@
         </div>
 
         <div class="modality-row">
-          <div class="mod-icon">🎙️</div>
+          <div class="mod-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+              <line x1="12" y1="19" x2="12" y2="23"></line>
+            </svg>
+          </div>
           <div class="mod-body">
             <div class="mod-label">Audio / Vishing</div>
             <div class="mod-bar-track">
@@ -172,7 +213,12 @@
         </div>
 
         <div class="modality-row">
-          <div class="mod-icon">📹</div>
+          <div class="mod-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="23 7 16 12 23 17 23 7"></polygon>
+              <rect x="1" y="5" width="15" height="14" rx="2"></rect>
+            </svg>
+          </div>
           <div class="mod-body">
             <div class="mod-label">Video / Deepfake</div>
             <div class="mod-bar-track">
@@ -183,176 +229,166 @@
         </div>
       </div>
 
-      <!-- Fusion Agreement -->
       <div class="fusion-row" id="fusionRow" style="display:none">
         <div class="fusion-label">Cross-Modal Correlation</div>
         <div class="fusion-value" id="fusionValue">--</div>
       </div>
 
-      <!-- SHAP Visualization -->
       <div class="shap-card" id="shapCard" style="display:none">
-        <div class="card-title">SHAP Feature Impact</div>
+        <div class="card-title">Feature Impact</div>
         <div class="shap-container" id="shapContainer"></div>
       </div>
 
-      <!-- Red Flags -->
       <div class="flags-card" id="flagsCard" style="display:none">
-        <div class="card-title">⚠️ Indicators Detected</div>
+        <div class="card-title">Indicators Detected</div>
         <ul class="flags-list" id="flagsList"></ul>
       </div>
 
-      <!-- Gemini -->
-      <div class="gemini-card">
-        <div class="gemini-header">
-          <span class="gemini-chip">✨ Vertex AI Gemini</span>
-          <span class="gemini-sub">AI Explanation</span>
+      <div class="summary-card">
+        <div class="summary-header">
+          <span class="summary-tag">Summary</span>
+          <span class="summary-sub">Scan Notes</span>
         </div>
-        <p class="gemini-text" id="geminiText">Waiting for fusion engine results...</p>
+        <p class="summary-text" id="geminiText">Waiting for scan results...</p>
       </div>
 
-    </div><!-- /panelCurrent -->
+    </div>
 
-    <!-- ══════════════════════════════════════════════
-       TAB 2: HISTORY
-  ══════════════════════════════════════════════════ -->
+    <!-- TAB 2: HISTORY -->
     <div id="panelHistory" class="panel">
       <div class="history-header">
         <div class="card-title">Recent Analyses</div>
         <button class="clear-btn" id="clearBtn">Clear</button>
       </div>
       <div id="historyList" class="history-list">
-        <div class="history-empty">No analyses yet. Browse some websites!</div>
+        <div class="history-empty">No scans recorded yet.</div>
       </div>
     </div>
 
-    <!-- ══════════════════════════════════════════════
-       TAB 3: SIMULATOR LAB
-  ══════════════════════════════════════════════════ -->
+    <!-- TAB 3: TEST CASES -->
     <div id="panelSim" class="panel">
       <div class="sim-header">
-        <div class="card-title">🧪 Demo Sandbox</div>
-        <p style="font-size: 11px; color: #94A3B8; margin-top: 5px;">Safely test PhishGuard models by pushing mock
-          multi-modal signals directly to the Cloud API.</p>
+        <div class="card-title">Test Payloads</div>
+        <p class="panel-desc">Send sample URL and text payloads to the active backend.</p>
       </div>
 
       <div class="sim-scenarios">
         <button class="sim-btn safe" id="btnSimSafe">
-          <div class="sim-btn-icon">🟢</div>
+          <div class="sim-btn-dot safe"></div>
           <div class="sim-btn-text">
-            <div class="sim-btn-title">Safe Banking (ICICI.com)</div>
-            <div class="sim-btn-desc">Legitimate URL, standard layout, no urgency.</div>
+            <div class="sim-btn-title">Legitimate Banking Login</div>
+            <div class="sim-btn-desc">Verified domain with standard login copy.</div>
           </div>
         </button>
 
         <button class="sim-btn low" id="btnSimSpam">
-          <div class="sim-btn-icon">🟡</div>
+          <div class="sim-btn-dot low"></div>
           <div class="sim-btn-text">
-            <div class="sim-btn-title">General Spam Email Link</div>
-            <div class="sim-btn-desc">Slightly suspicious keywords, unknown TLD.</div>
+            <div class="sim-btn-title">Promotional / Low-Trust Link</div>
+            <div class="sim-btn-desc">Uncommon TLD paired with promotional text.</div>
           </div>
         </button>
 
         <button class="sim-btn crit" id="btnSimCrit">
-          <div class="sim-btn-icon">🔴</div>
+          <div class="sim-btn-dot crit"></div>
           <div class="sim-btn-text">
-            <div class="sim-btn-title">Critical Multi-Modal Attack</div>
-            <div class="sim-btn-desc">Vishing script + forged PayPal domain + Deepfake.</div>
+            <div class="sim-btn-title">Credential &amp; Vishing Payload</div>
+            <div class="sim-btn-desc">Lookalike domain, urgent OTP prompt, and phone trigger.</div>
           </div>
         </button>
       </div>
     </div>
 
-    <!-- ══════════════════════════════════════════════
-       TAB 4: IMAGE FORENSICS INSPECTOR
-  ══════════════════════════════════════════════════ -->
+    <!-- TAB 4: IMAGE INSPECTOR -->
     <div id="panelImage" class="panel">
       <div class="sim-header">
-        <div class="card-title">🖼️ Standalone Image Forensics</div>
-        <p style="font-size: 11px; color: #94A3B8; margin-top: 5px;">
-          Detect AI generation (CIFAKE) & localized tampering / background inpainting (CASIA 2.0).
+        <div class="card-title">Image Inspection</div>
+        <p class="panel-desc">
+          Inspect an image file for compression anomalies (ELA) and frequency artifacts (2D-FFT).
         </p>
       </div>
 
-      <!-- Drag & Drop Zone -->
       <div class="image-dropzone" id="imageDropzone">
-        <div class="dropzone-icon">📁</div>
+        <div class="dropzone-icon" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+        </div>
         <div class="dropzone-title">Drop image file here</div>
-        <div class="dropzone-subtitle">or click to browse · paste with <kbd>Ctrl+V</kbd></div>
+        <div class="dropzone-subtitle">or click to browse, or paste with <kbd>Ctrl+V</kbd></div>
         <input type="file" id="imageFileInput" accept="image/png,image/jpeg,image/webp" style="display:none">
       </div>
 
-      <!-- Preview & Status -->
       <div class="image-preview-card" id="imagePreviewCard" style="display:none">
         <div class="image-preview-header">
-          <span class="preview-filename" id="previewFilename">image.png</span>
-          <span class="preview-dim" id="previewDimensions">--x--</span>
+          <span class="preview-filename" id="previewFilename">-</span>
+          <span class="preview-dim" id="previewDimensions">--</span>
         </div>
         <div class="image-preview-body">
           <img id="imagePreviewImg" class="preview-thumbnail" alt="Uploaded Preview">
           <div class="image-analyzing-spinner" id="imageSpinner" style="display:none">
             <div class="spinner-ring"></div>
-            <span>Running Forensic ELA & 2D-FFT Analysis...</span>
+            <span>Computing ELA and 2D-FFT metrics...</span>
           </div>
         </div>
       </div>
 
-      <!-- Forensic Results Card -->
       <div class="image-result-card" id="imageResultCard" style="display:none">
         <div class="image-result-header">
           <div class="result-badge" id="imageResultBadge">
-            <span id="imageVerdictIcon">⚠️</span>
-            <span id="imageVerdictText">TAMPERED / AI</span>
+            <span class="risk-dot" id="imageVerdictIcon"></span>
+            <span id="imageVerdictText">PENDING</span>
           </div>
-          <div class="result-risk-score" id="imageRiskScore">82% RISK</div>
+          <div class="result-risk-score" id="imageRiskScore">--%</div>
         </div>
 
         <div class="image-classification-sub" id="imageClassification">
-          Likely Tampered / AI Modified
+          Awaiting inspection
         </div>
 
-        <!-- Metrics Grid -->
         <div class="forensics-metrics-grid">
-          <div class="metric-pill">
+          <div class="metric-cell">
             <span class="metric-label">ELA Disparity</span>
-            <span class="metric-val" id="metricEla">--x</span>
+            <span class="metric-val" id="metricEla">--</span>
           </div>
-          <div class="metric-pill">
+          <div class="metric-cell">
             <span class="metric-label">2D-FFT Lattice</span>
             <span class="metric-val" id="metricFft">--</span>
           </div>
-          <div class="metric-pill">
+          <div class="metric-cell">
             <span class="metric-label">Edge Gradient</span>
-            <span class="metric-val" id="metricEdge">--x</span>
+            <span class="metric-val" id="metricEdge">--</span>
           </div>
-          <div class="metric-pill">
+          <div class="metric-cell">
             <span class="metric-label">PRNU Noise</span>
-            <span class="metric-val" id="metricNoise">--x</span>
+            <span class="metric-val" id="metricNoise">--</span>
           </div>
         </div>
 
-        <!-- Indicators Checklist -->
-        <div class="image-indicators-list" id="imageIndicatorsList">
-        </div>
+        <div class="image-indicators-list" id="imageIndicatorsList"></div>
 
-        <!-- Heatmap Action -->
         <div class="heatmap-section">
-          <button class="heatmap-btn" id="btnToggleHeatmap">
-            <span>🔥</span> View ELA Tampering Heatmap
-          </button>
+          <button class="heatmap-btn" id="btnToggleHeatmap">View ELA Heatmap</button>
           <div class="heatmap-container" id="heatmapContainer" style="display:none">
             <img id="heatmapImg" class="heatmap-display" alt="ELA Heatmap">
-            <div class="heatmap-caption">Glowing pixels indicate disparate compression error (edited regions)</div>
+            <div class="heatmap-caption">Brighter regions indicate localized compression differences</div>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- ── FOOTER ─────────────────────────────────── -->
+    <!-- FOOTER -->
     <footer class="footer">
-      PhishGuard Multi-Modal AI · Capstone Project
+      <span>PhishGuard</span>
+      <span class="footer-sep">|</span>
+      <a href="privacy.html" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
+      <span class="footer-sep">|</span>
+      <a href="terms.html" target="_blank" rel="noopener noreferrer">Terms &amp; Conditions</a>
     </footer>
 
-  </div><!-- /app -->
+  </div>
   <script src="popup.js"></script>
 </body>
 

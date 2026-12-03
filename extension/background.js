@@ -1,4 +1,4 @@
-// PhishGuard Extension — background.js (Service Worker)
+// PhishGuard Extension - background.js (Service Worker)
 // Dual-Mode Architecture: Smart Auto-Failover + Cloud Production + Local Demo
 
 'use strict';
@@ -147,7 +147,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
       const pct = Math.round((data.risk_score || 0) * 100);
       const isTampered = data.is_tampered;
-      const title = isTampered ? `⚠️ ${pct}% Tampered / AI Detected` : `✅ ${100 - pct}% Authentic Image`;
+      const title = isTampered ? `${pct}% Tampered or Synthetic Image` : `${100 - pct}% Authentic Image`;
       const message = isTampered
         ? (data.indicators && data.indicators[0] ? data.indicators[0] : 'Manipulated image elements detected.')
         : 'Uniform optical sensor noise and authentic compression verified.';
@@ -448,7 +448,7 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
   if (score >= 0.80) setBadge(tabId, '!!', '#EF4444');
   else if (score >= 0.60) setBadge(tabId, '!', '#F97316');
   else if (score >= 0.40) setBadge(tabId, '~', '#F59E0B');
-  else setBadge(tabId, '✓', '#10B981');
+  else setBadge(tabId, 'OK', '#10B981');
 
   console.log(`[PhishGuard] [${data._backend?.active?.toUpperCase()}] ${tab.url.substring(0, 60)} → ${(score * 100).toFixed(0)}% ${data.risk_level}`);
 
@@ -494,21 +494,21 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
         overlay.id = 'phishguard-warning-overlay';
         Object.assign(overlay.style, {
           position: 'fixed', top: '0', left: '0', width: '100vw', height: '100vh',
-          backgroundColor: 'rgba(20, 0, 0, 0.90)', color: '#fff',
+          backgroundColor: 'rgba(11, 15, 23, 0.94)', color: '#F8FAFC',
           zIndex: '2147483647', display: 'flex', flexDirection: 'column',
           justifyContent: 'center', alignItems: 'center', fontFamily: 'system-ui, sans-serif',
-          backdropFilter: 'blur(10px)', textAlign: 'center', padding: '20px', boxSizing: 'border-box'
+          textAlign: 'center', padding: '20px', boxSizing: 'border-box'
         });
         overlay.innerHTML = `
-          <div style="background: #111; padding: 40px; border-radius: 16px; max-width: 600px; box-shadow: 0 0 50px rgba(239,68,68,0.3); border: 2px solid #ef4444;">
-            <div style="font-size: 4rem; margin-bottom: 10px;">🛡️</div>
-            <h1 style="font-size: 2rem; margin: 0 0 10px 0; color: #ef4444;">PhishGuard Alert</h1>
-            <h2 style="font-size: 1.2rem; margin: 0 0 10px 0; color: #fca5a5;">High Risk Detected: ${(riskScore * 100).toFixed(0)}%</h2>
-            <div style="font-size: 0.8rem; color: #888; margin-bottom: 15px; text-transform: uppercase; letter-spacing: 1px;">Protected by PhishGuard AI (${backendName})</div>
-            <p style="font-size: 1rem; color: #ccc; margin-bottom: 30px; background: rgba(239,68,68,0.1); padding: 15px; border-radius: 8px; line-height: 1.5; white-space: pre-line; text-align: left;">
-              ${explanation || 'This page exhibits highly suspicious patterns and may be attempting to steal your information.'}
+          <div style="background: #111827; padding: 32px; border-radius: 6px; max-width: 560px; border: 1px solid #EF4444;">
+            <div style="font-size: 11px; font-weight: 700; color: #EF4444; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 8px;">Security Warning</div>
+            <h1 style="font-size: 22px; margin: 0 0 8px 0; color: #F8FAFC;">PhishGuard Alert</h1>
+            <h2 style="font-size: 15px; margin: 0 0 10px 0; color: #FCA5A5;">High Risk Detected: ${(riskScore * 100).toFixed(0)}%</h2>
+            <div style="font-size: 11px; color: #94A3B8; margin-bottom: 16px; text-transform: uppercase; letter-spacing: 0.06em;">PhishGuard (${backendName})</div>
+            <p style="font-size: 13px; color: #E2E8F0; margin-bottom: 24px; background: #0B0F17; border: 1px solid #1E293B; padding: 14px; border-radius: 4px; line-height: 1.5; white-space: pre-line; text-align: left;">
+              ${explanation || 'This page exhibits suspicious patterns and may be attempting to steal your information.'}
             </p>
-            <button id="phishguard-dismiss-btn" style="background: #ef4444; color: white; border: none; padding: 12px 24px; font-size: 1rem; border-radius: 6px; cursor: pointer; font-weight: bold; width: 100%; transition: background 0.2s;">
+            <button id="phishguard-dismiss-btn" style="background: #DC2626; color: #FFFFFF; border: none; padding: 11px 20px; font-size: 13px; border-radius: 4px; cursor: pointer; font-weight: 600; width: 100%;">
               I understand the risks, proceed anyway
             </button>
           </div>
@@ -521,9 +521,9 @@ async function analyzeTab(tabId, tab, liveVideoFrames = null, playerRect = null,
       args: [
         Math.max(score, (data.individual_risks?.video || 0)),
         (data.video_indicators && data.video_indicators.length > 0)
-          ? `⚠️ SYNTHETIC DEEPFAKE ARTIFACTS DETECTED:\n${data.video_indicators.map(i => `• ${i}`).join('\n')}`
-          : (data.ai_explanation || 'This page exhibits highly suspicious patterns.'),
-        data._backend?.active === 'cloud' ? 'Cloud Production' : 'Local Engine'
+          ? `SYNTHETIC MEDIA ARTIFACTS DETECTED:\n${data.video_indicators.map(i => `- ${i}`).join('\n')}`
+          : (data.ai_explanation || 'This page exhibits suspicious patterns.'),
+        data._backend?.active === 'cloud' ? 'Cloud Endpoint' : 'Local Engine'
       ]
     }).catch(err => console.warn('[PhishGuard] Failed to inject warning overlay:', err));
   }
@@ -547,6 +547,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       sendResponse({ success: true, backend });
     })();
     return true; // Keep message channel open for async response
+  }
+
+  if (request.action === 'refreshBackend') {
+    (async () => {
+      const backend = await resolveActiveBackend();
+      if (request.tabId) {
+        chrome.tabs.get(request.tabId, (tab) => {
+          if (chrome.runtime.lastError || !tab) return;
+          if (tab && tab.url) analyzeTab(tab.id, tab);
+        });
+      }
+      sendResponse({ success: true, backend });
+    })();
+    return true;
   }
 
   if (request.action === 'getBackendStatus') {

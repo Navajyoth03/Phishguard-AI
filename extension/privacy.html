@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Privacy Policy - PhishGuard</title>
+  <link rel="icon" type="image/png" sizes="48x48" href="icons/icon48.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="icons/icon16.png">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0B0F17;
+      color: #E2E8F0;
+      line-height: 1.65;
+      padding: 40px 20px;
+    }
+    .container {
+      max-width: 760px;
+      margin: 0 auto;
+      background: #111827;
+      border: 1px solid #1E293B;
+      border-radius: 6px;
+      padding: 32px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid #1E293B;
+      padding-bottom: 16px;
+      margin-bottom: 24px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 16px;
+      font-weight: 700;
+      color: #F8FAFC;
+    }
+    .nav-links { display: flex; gap: 16px; font-size: 13px; }
+    .nav-links a { color: #38BDF8; text-decoration: none; }
+    .nav-links a:hover { text-decoration: underline; }
+    h1 { font-size: 24px; font-weight: 700; color: #F8FAFC; margin-bottom: 6px; }
+    .updated { font-size: 12px; color: #94A3B8; margin-bottom: 24px; }
+    h2 { font-size: 15px; font-weight: 600; color: #F8FAFC; margin: 22px 0 8px; }
+    p, li { font-size: 14px; color: #CBD5E1; margin-bottom: 10px; }
+    ul { padding-left: 20px; }
+    li { margin-bottom: 6px; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      background: #0B0F17;
+      border: 1px solid #1E293B;
+      padding: 1px 5px;
+      border-radius: 3px;
+      color: #93C5FD;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="PhishGuard" width="22" height="22">
+        <span>PhishGuard</span>
+      </div>
+      <div class="nav-links">
+        <a href="privacy.html">Privacy Policy</a>
+        <a href="terms.html">Terms &amp; Conditions</a>
+      </div>
+    </div>
+
+    <h1>Privacy Policy</h1>
+    <div class="updated">Effective Date: December 4, 2026</div>
+
+    <p>
+      PhishGuard inspects web pages, media streams, and user-submitted images for phishing and synthetic media indicators.
+      This policy explains what data the browser extension processes and where it is sent.
+    </p>
+
+    <h2>1. Data Processed During Page Inspection</h2>
+    <p>When a web page finishes loading or plays active HTML5 media, the extension extracts and sends the following to your selected backend endpoint (Local, Cloud, or Custom Domain):</p>
+    <ul>
+      <li><strong>Page URL and visible text snippet:</strong> The active tab URL and up to 3,500 characters of visible page text.</li>
+      <li><strong>DOM structure flags:</strong> Counts and flags for images, forms, password inputs, iframes, hidden elements, audio/video tags, and external favicon/image ratios.</li>
+      <li><strong>Active media samples:</strong> When a video plays, up to 6 captured frames and the player bounding rectangle. When audio plays, a short WebM audio snippet recorded from the media element.</li>
+      <li><strong>Submitted images:</strong> Images you upload, paste, or right-click with "Inspect Image Forensics".</li>
+    </ul>
+
+    <h2>2. Where Data Is Sent</h2>
+    <p>
+      Requests are sent only to the backend server configured in the extension:
+    </p>
+    <ul>
+      <li><strong>Local mode:</strong> <code>http://127.0.0.1:5000</code> (or your configured custom local URL), keeping all data on your own machine.</li>
+      <li><strong>Cloud / Custom Domain mode:</strong> Your connected custom domain or the default hosted endpoint.</li>
+    </ul>
+
+    <h2>3. Local Browser Storage</h2>
+    <p>
+      PhishGuard uses <code>chrome.storage.local</code> to store your recent scan history (up to 50 entries), active tab analysis results, server mode preference, and custom endpoint URLs. You can clear scan history at any time from the History tab.
+    </p>
+
+    <h2>4. Third-Party Sharing and Tracking</h2>
+    <p>
+      PhishGuard does not sell user data, display advertisements, or include third-party analytics trackers.
+    </p>
+
+    <h2>5. User Control</h2>
+    <p>
+      You can switch to Local mode, connect your own custom domain endpoint, clear stored history, or uninstall the extension at any time via your browser settings.
+    </p>
+  </div>
+</body>
+</html>
