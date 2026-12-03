@@ -114,6 +114,111 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 // ── CONTEXT MENU IMAGE FORENSICS ───────────────────────────────
+function arrayBufferToDataUrl(buffer, mimeType = 'image/jpeg') {
+  const bytes = new Uint8Array(buffer);
+  const chunks = [];
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
+  }
+  return `data:${mimeType};base64,${btoa(chunks.join(''))}`;
+}
+
+async function acquireImagePayload(imgUrl, tab) {
+  const cleanName = (() => {
+    try {
+      const p = new URL(imgUrl).pathname.split('/').pop();
+      return p && p.length <= 80 ? p : 'web_image.jpg';
+    } catch (_) {
+      return 'web_image.jpg';
+    }
+  })();
+
+  if (imgUrl.startsWith('data:image/svg')) {
+    throw new Error('SVG vector graphics are not inspectable raster images.');
+  }
+  if (imgUrl.startsWith('data:image')) {
+    return { image: imgUrl, filename: 'inline_image.png' };
+  }
+
+  // 1. Try direct fetch from extension SW (preserves exact raw C2PA/EXIF bytes & browser session cookies)
+  if (imgUrl.startsWith('http://') || imgUrl.startsWith('https://')) {
+    try {
+      const imgRes = await fetch(imgUrl, { signal: AbortSignal.timeout(12000) });
+      if (imgRes.ok) {
+        const ct = (imgRes.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('svg')) {
+          throw new Error('SVG vector graphics are not inspectable raster images.');
+        }
+        if (!ct.includes('text/html') && !ct.includes('avif')) {
+          const buf = await imgRes.arrayBuffer();
+          if (buf.byteLength > 256 && buf.byteLength <= 18 * 1024 * 1024) {
+            const mime = ct.startsWith('image/') ? ct.split(';')[0] : 'image/jpeg';
+            return { image: arrayBufferToDataUrl(buf, mime), filename: cleanName };
+          }
+        }
+      }
+    } catch (e) {
+      if (e.message && e.message.includes('SVG')) throw e;
+    }
+  }
+
+  // 2. Fallback inside active tab (handles blob: URLs on ChatGPT/Gemini, Referer-gated CDNs, and DOM images)
+  if (tab && tab.id) {
+    try {
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        args: [imgUrl],
+        func: async (targetUrl) => {
+          try {
+            const resp = await fetch(targetUrl, { credentials: 'include' });
+            if (resp.ok) {
+              const blob = await resp.blob();
+              if (blob.type && blob.type.includes('svg')) return { error: 'SVG_UNSUPPORTED' };
+              if (blob.size > 256 && blob.size <= 18 * 1024 * 1024 && !blob.type.includes('html')) {
+                const dataUrl = await new Promise((resolve) => {
+                  const reader = new FileReader();
+                  reader.onloadend = () => resolve(reader.result);
+                  reader.onerror = () => resolve(null);
+                  reader.readAsDataURL(blob);
+                });
+                if (dataUrl) return { dataUrl };
+              }
+            }
+          } catch (_) {}
+
+          // Canvas fallback for untainted loaded <img> elements matching targetUrl
+          try {
+            const imgs = Array.from(document.images || []);
+            const match = imgs.find(im => im.currentSrc === targetUrl || im.src === targetUrl);
+            if (match && match.complete && match.naturalWidth > 0) {
+              const canvas = document.createElement('canvas');
+              canvas.width = Math.min(match.naturalWidth, 1600);
+              canvas.height = Math.round(match.naturalHeight * (canvas.width / match.naturalWidth));
+              const ctx = canvas.getContext('2d');
+              ctx.drawImage(match, 0, 0, canvas.width, canvas.height);
+              return { dataUrl: canvas.toDataURL('image/png') };
+            }
+          } catch (_) {}
+          return null;
+        }
+      });
+      const out = injected?.[0]?.result;
+      if (out?.error === 'SVG_UNSUPPORTED') {
+        throw new Error('SVG vector graphics are not inspectable raster images.');
+      }
+      if (out?.dataUrl) {
+        return { image: out.dataUrl, filename: cleanName };
+      }
+    } catch (e) {
+      if (e.message && e.message.includes('SVG')) throw e;
+    }
+  }
+
+  // 3. Last resort: let backend download the public URL directly
+  return { image_url: imgUrl, filename: cleanName };
+}
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === 'phishguard-inspect-image') {
     const imgUrl = info.srcUrl;
@@ -129,7 +234,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
     try {
       const backend = await resolveActiveBackend();
-      const reqBody = JSON.stringify({ image_url: imgUrl });
+      const payloadObj = await acquireImagePayload(imgUrl, tab);
+      const reqBody = JSON.stringify(payloadObj);
       let res = await fetch(`${backend.url}/analyze_image_file`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -148,7 +254,12 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       }
 
       if (!res.ok) {
-        throw new Error(`Server returned HTTP ${res.status}`);
+        let detail = `Server returned HTTP ${res.status}`;
+        try {
+          const errJson = await res.json();
+          if (errJson?.error) detail = errJson.error;
+        } catch (_) {}
+        throw new Error(detail);
       }
 
       const data = await res.json();

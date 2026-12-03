@@ -1619,18 +1619,33 @@ def analyze_image_file():
             elif data.get('image_url') or data.get('url'):
                 target_url = data.get('image_url') or data.get('url')
                 filename = os.path.basename(urlparse(target_url).path) or "web_image.jpg"
-                if target_url.startswith('data:image'):
+                if target_url.startswith('data:image/svg'):
+                    return jsonify({"error": "SVG vector images are not supported for raster forensics.", "success": False}), 400
+                if target_url.startswith('data:image') and ',' in target_url:
                     b64_str = target_url.split(',', 1)[1]
                     raw_bytes = base64.b64decode(b64_str)
                     img = Image.open(io.BytesIO(raw_bytes))
-                else:
-                    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PhishGuard-Forensics/3.0'}
+                elif target_url.startswith(('http://', 'https://')):
+                    parsed = urlparse(target_url)
+                    headers = {
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                        'Referer': f"{parsed.scheme}://{parsed.netloc}/"
+                    }
                     resp = requests.get(target_url, headers=headers, timeout=12)
+                    if resp.status_code in (403, 406):
+                        headers['Referer'] = 'https://www.google.com/'
+                        resp = requests.get(target_url, headers=headers, timeout=12)
                     if resp.status_code == 200:
                         raw_bytes = resp.content
-                        img = Image.open(io.BytesIO(raw_bytes))
+                        try:
+                            img = Image.open(io.BytesIO(raw_bytes))
+                        except Exception:
+                            return jsonify({"error": f"Unsupported image format from source ({resp.headers.get('content-type', 'unknown')})", "success": False}), 400
                     else:
                         return jsonify({"error": f"Failed to download image (HTTP {resp.status_code})", "success": False}), 400
+                else:
+                    return jsonify({"error": "Unsupported image URL scheme (reload extension to inspect browser-cached images).", "success": False}), 400
 
         if img is None:
             return jsonify({"error": "No image file, base64 payload, or image URL provided.", "success": False}), 400
