@@ -691,14 +691,9 @@ function initImageForensics() {
     });
   }
 
-  chrome.storage.local.get(['phishguard_last_image_result', 'phishguard_last_image_time'], (res) => {
+  chrome.storage.local.get(['phishguard_last_image_result'], (res) => {
     if (res && res.phishguard_last_image_result) {
-      const data = res.phishguard_last_image_result;
-      renderImageResult(data);
-      const elapsed = Date.now() - (res.phishguard_last_image_time || 0);
-      if (elapsed < 10 * 60 * 1000) {
-        switchTab('image');
-      }
+      renderImageResult(res.phishguard_last_image_result);
     }
   });
 }
